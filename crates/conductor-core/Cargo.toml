@@ -1,0 +1,12 @@
+[package]
+name = "conductor-core"
+version = "0.0.0"
+edition = { workspace = true }
+rust-version = { workspace = true }
+authors = { workspace = true }
+license = { workspace = true }
+description = "Conductor core domain types and business logic"
+publish = false
+
+[lints]
+workspace = true

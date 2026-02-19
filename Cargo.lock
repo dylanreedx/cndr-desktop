@@ -308,6 +308,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "conductor-cache"
+version = "0.0.0"
+
+[[package]]
+name = "conductor-config"
+version = "0.0.0"
+
+[[package]]
+name = "conductor-core"
+version = "0.0.0"
+
+[[package]]
+name = "conductor-db"
+version = "0.0.0"
+
+[[package]]
 name = "conductor-desktop-app"
 version = "0.0.0"
 dependencies = [
@@ -316,6 +332,14 @@ dependencies = [
  "tauri",
  "tauri-build",
 ]
+
+[[package]]
+name = "conductor-search"
+version = "0.0.0"
+
+[[package]]
+name = "conductor-watcher"
+version = "0.0.0"
 
 [[package]]
 name = "convert_case"

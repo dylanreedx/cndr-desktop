@@ -1,6 +1,14 @@
 [workspace]
 resolver = "2"
-members = ["apps/desktop/src-tauri"]
+members = [
+    "apps/desktop/src-tauri",
+    "crates/conductor-core",
+    "crates/conductor-db",
+    "crates/conductor-config",
+    "crates/conductor-watcher",
+    "crates/conductor-search",
+    "crates/conductor-cache",
+]
 
 [workspace.package]
 edition = "2024"

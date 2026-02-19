@@ -1,0 +1,12 @@
+[package]
+name = "conductor-search"
+version = "0.0.0"
+edition = { workspace = true }
+rust-version = { workspace = true }
+authors = { workspace = true }
+license = { workspace = true }
+description = "Conductor search and indexing"
+publish = false
+
+[lints]
+workspace = true
