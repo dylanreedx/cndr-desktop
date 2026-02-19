@@ -8,5 +8,11 @@ license = { workspace = true }
 description = "Conductor in-memory caching layer"
 publish = false
 
+[dependencies]
+conductor-core = { path = "../conductor-core" }
+dashmap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
 [lints]
 workspace = true

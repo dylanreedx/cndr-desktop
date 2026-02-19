@@ -3045,4 +3045,327 @@ mod tests {
         let v1_mem = results.iter().find(|m| m.id == "m1").expect("v1 memory not found");
         assert!((v1_mem.importance - 0.5).abs() < f64::EPSILON); // 5/10 = 0.5
     }
+
+    // =========================================================
+    // QUERY_STATS TESTS
+    // =========================================================
+
+    // --- Basic tests ---
+
+    #[test]
+    fn query_stats_empty_pool_returns_zero_stats() {
+        let pool = ConnectionPool::new();
+        let stats = query_stats(&pool).unwrap();
+
+        assert_eq!(stats.total_projects, 0);
+        assert_eq!(stats.total_features, 0);
+        assert!(stats.features_by_status.is_empty());
+        assert_eq!(stats.total_sessions, 0);
+        assert_eq!(stats.active_sessions, 0);
+        assert_eq!(stats.total_memories, 0);
+        assert!(stats.memories_by_type.is_empty());
+        assert_eq!(stats.total_associations, 0);
+        assert_eq!(stats.avg_importance, 0.0);
+        assert_eq!(stats.unresolved_issues, 0);
+        assert_eq!(stats.database_count, 0);
+    }
+
+    #[test]
+    fn query_stats_empty_v2_db_returns_zero_stats() {
+        let db = create_v2_db();
+        let pool = open_pool(&db);
+        let stats = query_stats(&pool).unwrap();
+
+        // A DB with no rows should have database_count=1 but all counts zero
+        assert_eq!(stats.database_count, 1);
+        assert_eq!(stats.total_projects, 0);
+        assert_eq!(stats.total_features, 0);
+        assert!(stats.features_by_status.is_empty());
+        assert_eq!(stats.total_sessions, 0);
+        assert_eq!(stats.active_sessions, 0);
+        assert_eq!(stats.total_memories, 0);
+        assert!(stats.memories_by_type.is_empty());
+        assert_eq!(stats.total_associations, 0);
+        assert_eq!(stats.avg_importance, 0.0);
+        assert_eq!(stats.unresolved_issues, 0);
+    }
+
+    #[test]
+    fn query_stats_total_projects_counted() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Alpha", "rust");
+            insert_project(conn, "p2", "Beta", "node");
+            insert_project(conn, "p3", "Gamma", "python");
+        });
+        let pool = open_pool(&db);
+        let stats = query_stats(&pool).unwrap();
+
+        assert_eq!(stats.total_projects, 3);
+    }
+
+    #[test]
+    fn query_stats_features_by_status() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_feature(conn, "f1", "p1", "pending");
+            insert_feature(conn, "f2", "p1", "pending");
+            insert_feature(conn, "f3", "p1", "in_progress");
+            insert_feature(conn, "f4", "p1", "passed");
+            insert_feature(conn, "f5", "p1", "failed");
+        });
+        let pool = open_pool(&db);
+        let stats = query_stats(&pool).unwrap();
+
+        assert_eq!(stats.total_features, 5);
+        assert_eq!(*stats.features_by_status.get("pending").unwrap(), 2);
+        assert_eq!(*stats.features_by_status.get("in_progress").unwrap(), 1);
+        assert_eq!(*stats.features_by_status.get("passed").unwrap(), 1);
+        assert_eq!(*stats.features_by_status.get("failed").unwrap(), 1);
+        // blocked and archived are not present
+        assert!(!stats.features_by_status.contains_key("blocked"));
+        assert!(!stats.features_by_status.contains_key("archived"));
+    }
+
+    #[test]
+    fn query_stats_sessions_and_active() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_session(conn, "s1", "p1", "active");
+            insert_session(conn, "s2", "p1", "active");
+            insert_session(conn, "s3", "p1", "completed");
+            insert_session(conn, "s4", "p1", "pending");
+        });
+        let pool = open_pool(&db);
+        let stats = query_stats(&pool).unwrap();
+
+        assert_eq!(stats.total_sessions, 4);
+        assert_eq!(stats.active_sessions, 2);
+    }
+
+    #[test]
+    fn query_stats_memories_and_by_type_v2() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_memory_v2(conn, "m1", None, "mem1", "general", 0.5, None);
+            insert_memory_v2(conn, "m2", None, "mem2", "pattern", 0.8, None);
+            insert_memory_v2(conn, "m3", None, "mem3", "pattern", 0.6, None);
+            insert_memory_v2(conn, "m4", None, "mem4", "decision", 0.9, None);
+        });
+        let pool = open_pool(&db);
+        let stats = query_stats(&pool).unwrap();
+
+        assert_eq!(stats.total_memories, 4);
+        assert_eq!(*stats.memories_by_type.get("general").unwrap(), 1);
+        assert_eq!(*stats.memories_by_type.get("pattern").unwrap(), 2);
+        assert_eq!(*stats.memories_by_type.get("decision").unwrap(), 1);
+    }
+
+    #[test]
+    fn query_stats_associations_v2() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_memory_v2(conn, "m1", None, "mem1", "general", 0.5, None);
+            insert_memory_v2(conn, "m2", None, "mem2", "general", 0.5, None);
+            insert_memory_v2(conn, "m3", None, "mem3", "general", 0.5, None);
+            insert_memory_association(conn, "a1", "m1", "m2", "related_to");
+            insert_memory_association(conn, "a2", "m2", "m3", "updates");
+            insert_memory_association(conn, "a3", "m1", "m3", "contradicts");
+        });
+        let pool = open_pool(&db);
+        let stats = query_stats(&pool).unwrap();
+
+        assert_eq!(stats.total_associations, 3);
+    }
+
+    #[test]
+    fn query_stats_avg_importance_v2() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            // importances: 0.4, 0.6, 0.8 → average = 0.6
+            insert_memory_v2(conn, "m1", None, "mem1", "general", 0.4, None);
+            insert_memory_v2(conn, "m2", None, "mem2", "general", 0.6, None);
+            insert_memory_v2(conn, "m3", None, "mem3", "general", 0.8, None);
+        });
+        let pool = open_pool(&db);
+        let stats = query_stats(&pool).unwrap();
+
+        assert_eq!(stats.total_memories, 3);
+        assert!((stats.avg_importance - 0.6).abs() < 1e-9, "avg_importance: {}", stats.avg_importance);
+    }
+
+    #[test]
+    fn query_stats_unresolved_issues() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_quality_reflection(conn, "qr1", "p1", "feature_complete", 0); // unresolved
+            insert_quality_reflection(conn, "qr2", "p1", "session_complete", 0); // unresolved
+            insert_quality_reflection(conn, "qr3", "p1", "handoff", 1);         // resolved
+        });
+        let pool = open_pool(&db);
+        let stats = query_stats(&pool).unwrap();
+
+        assert_eq!(stats.unresolved_issues, 2);
+    }
+
+    #[test]
+    fn query_stats_database_count() {
+        let db1 = create_v2_db();
+        let db2 = create_v2_db();
+        let pool = ConnectionPool::new();
+        pool.open_database(db1.path()).unwrap();
+        pool.open_database(db2.path()).unwrap();
+        let stats = query_stats(&pool).unwrap();
+
+        assert_eq!(stats.database_count, 2);
+    }
+
+    // --- V1 tests ---
+
+    #[test]
+    fn query_stats_v1_associations_zero() {
+        // V1 has no memory_associations table, so total_associations must remain 0
+        let db = create_v1_db();
+        with_write_conn(&db, |conn| {
+            insert_memory_v1(conn, "m1", None, "mem1", Some(5));
+            insert_memory_v1(conn, "m2", None, "mem2", Some(7));
+        });
+        let pool = open_pool(&db);
+        let stats = query_stats(&pool).unwrap();
+
+        assert_eq!(stats.total_associations, 0);
+    }
+
+    #[test]
+    fn query_stats_v1_memories_all_general() {
+        // V1 memories have no memory_type column, so they are all counted as "general"
+        let db = create_v1_db();
+        with_write_conn(&db, |conn| {
+            insert_memory_v1(conn, "m1", None, "mem1", Some(5));
+            insert_memory_v1(conn, "m2", None, "mem2", Some(3));
+            insert_memory_v1(conn, "m3", None, "mem3", Some(8));
+        });
+        let pool = open_pool(&db);
+        let stats = query_stats(&pool).unwrap();
+
+        assert_eq!(stats.total_memories, 3);
+        assert_eq!(*stats.memories_by_type.get("general").unwrap(), 3,
+            "All V1 memories should be classified as 'general'");
+        // No other types should be present
+        assert_eq!(stats.memories_by_type.len(), 1);
+    }
+
+    #[test]
+    fn query_stats_v1_importance_normalized() {
+        // V1 importance is stored as integer (0-10); query_stats normalizes by /10.0
+        // importance values: 4 and 6 → normalized: 0.4 and 0.6 → avg = 0.5
+        let db = create_v1_db();
+        with_write_conn(&db, |conn| {
+            insert_memory_v1(conn, "m1", None, "mem1", Some(4));
+            insert_memory_v1(conn, "m2", None, "mem2", Some(6));
+        });
+        let pool = open_pool(&db);
+        let stats = query_stats(&pool).unwrap();
+
+        assert_eq!(stats.total_memories, 2);
+        // avg = (0.4 + 0.6) / 2 = 0.5
+        assert!((stats.avg_importance - 0.5).abs() < 1e-9,
+            "avg_importance: {}", stats.avg_importance);
+    }
+
+    // --- Multi-DB tests ---
+
+    #[test]
+    fn query_stats_accumulates_across_dbs() {
+        let db1 = create_v2_db();
+        let db2 = create_v2_db();
+
+        with_write_conn(&db1, |conn| {
+            insert_project(conn, "p1", "Project1", "rust");
+            insert_feature(conn, "f1", "p1", "pending");
+            insert_feature(conn, "f2", "p1", "passed");
+            insert_session(conn, "s1", "p1", "active");
+            insert_memory_v2(conn, "m1", None, "mem1", "general", 0.5, None);
+        });
+
+        with_write_conn(&db2, |conn| {
+            insert_project(conn, "p2", "Project2", "node");
+            insert_feature(conn, "f3", "p2", "pending");
+            insert_session(conn, "s2", "p2", "completed");
+            insert_session(conn, "s3", "p2", "active");
+            insert_memory_v2(conn, "m2", None, "mem2", "pattern", 0.7, None);
+        });
+
+        let pool = ConnectionPool::new();
+        pool.open_database(db1.path()).unwrap();
+        pool.open_database(db2.path()).unwrap();
+        let stats = query_stats(&pool).unwrap();
+
+        assert_eq!(stats.database_count, 2);
+        assert_eq!(stats.total_projects, 2);
+        assert_eq!(stats.total_features, 3);
+        assert_eq!(stats.total_sessions, 3);
+        assert_eq!(stats.active_sessions, 2);
+        assert_eq!(stats.total_memories, 2);
+
+        // features_by_status accumulated: pending=2 (f1+f3), passed=1 (f2)
+        assert_eq!(*stats.features_by_status.get("pending").unwrap(), 2);
+        assert_eq!(*stats.features_by_status.get("passed").unwrap(), 1);
+
+        // memories_by_type accumulated: general=1, pattern=1
+        assert_eq!(*stats.memories_by_type.get("general").unwrap(), 1);
+        assert_eq!(*stats.memories_by_type.get("pattern").unwrap(), 1);
+    }
+
+    #[test]
+    fn query_stats_weighted_avg_importance() {
+        // DB1: 3 memories with importance 0.2, 0.4, 0.6 → sum=1.2
+        // DB2: 1 memory with importance 1.0 → sum=1.0
+        // Total: count=4, sum=2.2, avg=0.55
+        let db1 = create_v2_db();
+        let db2 = create_v2_db();
+
+        with_write_conn(&db1, |conn| {
+            insert_memory_v2(conn, "m1", None, "mem1", "general", 0.2, None);
+            insert_memory_v2(conn, "m2", None, "mem2", "general", 0.4, None);
+            insert_memory_v2(conn, "m3", None, "mem3", "general", 0.6, None);
+        });
+
+        with_write_conn(&db2, |conn| {
+            insert_memory_v2(conn, "m4", None, "mem4", "general", 1.0, None);
+        });
+
+        let pool = ConnectionPool::new();
+        pool.open_database(db1.path()).unwrap();
+        pool.open_database(db2.path()).unwrap();
+        let stats = query_stats(&pool).unwrap();
+
+        assert_eq!(stats.total_memories, 4);
+        let expected_avg = (0.2 + 0.4 + 0.6 + 1.0) / 4.0; // 0.55
+        assert!((stats.avg_importance - expected_avg).abs() < 1e-9,
+            "avg_importance: {} (expected {})", stats.avg_importance, expected_avg);
+    }
+
+    // --- Edge cases ---
+
+    #[test]
+    fn query_stats_no_memories_avg_zero() {
+        // With no memories at all, avg_importance must be 0.0 (not NaN/Inf)
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_feature(conn, "f1", "p1", "pending");
+        });
+        let pool = open_pool(&db);
+        let stats = query_stats(&pool).unwrap();
+
+        assert_eq!(stats.total_memories, 0);
+        assert_eq!(stats.avg_importance, 0.0,
+            "avg_importance should be 0.0 when there are no memories");
+        // Verify it's not NaN or infinite
+        assert!(stats.avg_importance.is_finite());
+    }
 }

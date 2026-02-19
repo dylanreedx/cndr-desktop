@@ -322,6 +322,12 @@ dependencies = [
 [[package]]
 name = "conductor-cache"
 version = "0.0.0"
+dependencies = [
+ "conductor-core",
+ "dashmap",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "conductor-config"
