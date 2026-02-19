@@ -622,3 +622,904 @@ pub struct Config {
     pub sync: SyncConfig,
     pub theme: Theme,
 }
+
+// ============================================================
+// COMPOSITE ID UTILITIES
+// ============================================================
+
+/// Parse a composite ID of the form "alias:uuid" into (alias, id).
+/// Returns None if the input does not contain a colon.
+pub fn parse_composite_id(composite_id: &str) -> Option<(&str, &str)> {
+    composite_id.split_once(':')
+}
+
+/// Create a composite ID from an alias and a raw entity ID.
+pub fn make_composite_id(alias: &str, id: &str) -> String {
+    format!("{alias}:{id}")
+}
+
+// ===================
+// TESTS
+// ===================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    // ---- Enum serialization roundtrips ----
+
+    #[test]
+    fn session_status_serializes_snake_case() {
+        assert_eq!(serde_json::to_string(&SessionStatus::Pending).unwrap(), "\"pending\"");
+        assert_eq!(serde_json::to_string(&SessionStatus::Active).unwrap(), "\"active\"");
+        assert_eq!(serde_json::to_string(&SessionStatus::Completed).unwrap(), "\"completed\"");
+    }
+
+    #[test]
+    fn session_status_deserializes_snake_case() {
+        let v: SessionStatus = serde_json::from_str("\"pending\"").unwrap();
+        assert!(matches!(v, SessionStatus::Pending));
+        let v: SessionStatus = serde_json::from_str("\"active\"").unwrap();
+        assert!(matches!(v, SessionStatus::Active));
+        let v: SessionStatus = serde_json::from_str("\"completed\"").unwrap();
+        assert!(matches!(v, SessionStatus::Completed));
+    }
+
+    #[test]
+    fn feature_status_serializes_snake_case() {
+        assert_eq!(serde_json::to_string(&FeatureStatus::Pending).unwrap(), "\"pending\"");
+        assert_eq!(serde_json::to_string(&FeatureStatus::InProgress).unwrap(), "\"in_progress\"");
+        assert_eq!(serde_json::to_string(&FeatureStatus::Passed).unwrap(), "\"passed\"");
+        assert_eq!(serde_json::to_string(&FeatureStatus::Failed).unwrap(), "\"failed\"");
+        assert_eq!(serde_json::to_string(&FeatureStatus::Blocked).unwrap(), "\"blocked\"");
+        assert_eq!(serde_json::to_string(&FeatureStatus::Archived).unwrap(), "\"archived\"");
+    }
+
+    #[test]
+    fn feature_status_roundtrip() {
+        let original = FeatureStatus::InProgress;
+        let json = serde_json::to_string(&original).unwrap();
+        let restored: FeatureStatus = serde_json::from_str(&json).unwrap();
+        assert!(matches!(restored, FeatureStatus::InProgress));
+    }
+
+    #[test]
+    fn memory_relation_serializes_snake_case() {
+        assert_eq!(serde_json::to_string(&MemoryRelation::Updates).unwrap(), "\"updates\"");
+        assert_eq!(serde_json::to_string(&MemoryRelation::Contradicts).unwrap(), "\"contradicts\"");
+        assert_eq!(serde_json::to_string(&MemoryRelation::RelatedTo).unwrap(), "\"related_to\"");
+        assert_eq!(serde_json::to_string(&MemoryRelation::PartOf).unwrap(), "\"part_of\"");
+    }
+
+    #[test]
+    fn error_type_serializes_snake_case() {
+        assert_eq!(serde_json::to_string(&ErrorType::TestFailure).unwrap(), "\"test_failure\"");
+        assert_eq!(serde_json::to_string(&ErrorType::BuildError).unwrap(), "\"build_error\"");
+        assert_eq!(serde_json::to_string(&ErrorType::RuntimeError).unwrap(), "\"runtime_error\"");
+        assert_eq!(serde_json::to_string(&ErrorType::Blocked).unwrap(), "\"blocked\"");
+        assert_eq!(serde_json::to_string(&ErrorType::Other).unwrap(), "\"other\"");
+    }
+
+    #[test]
+    fn reflection_type_serializes_snake_case() {
+        assert_eq!(
+            serde_json::to_string(&ReflectionType::FeatureComplete).unwrap(),
+            "\"feature_complete\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ReflectionType::SessionComplete).unwrap(),
+            "\"session_complete\""
+        );
+        assert_eq!(serde_json::to_string(&ReflectionType::Handoff).unwrap(), "\"handoff\"");
+    }
+
+    #[test]
+    fn theme_serializes_snake_case() {
+        assert_eq!(serde_json::to_string(&Theme::Light).unwrap(), "\"light\"");
+        assert_eq!(serde_json::to_string(&Theme::Dark).unwrap(), "\"dark\"");
+        assert_eq!(serde_json::to_string(&Theme::System).unwrap(), "\"system\"");
+    }
+
+    #[test]
+    fn theme_roundtrip() {
+        let json = serde_json::to_string(&Theme::System).unwrap();
+        let restored: Theme = serde_json::from_str(&json).unwrap();
+        assert!(matches!(restored, Theme::System));
+    }
+
+    // ---- SyncConfig cacheTTL key ----
+
+    #[test]
+    fn sync_config_cache_ttl_key_is_correct() {
+        let cfg = SyncConfig {
+            default_interval: 30,
+            live_interval: 5,
+            cache_ttl: 300,
+        };
+        let json = serde_json::to_string(&cfg).unwrap();
+        // Must contain "cacheTTL" (not "cacheTtl")
+        assert!(
+            json.contains("\"cacheTTL\""),
+            "Expected \"cacheTTL\" in JSON, got: {json}"
+        );
+        assert!(
+            !json.contains("\"cacheTtl\""),
+            "Unexpected \"cacheTtl\" found in JSON: {json}"
+        );
+        // Roundtrip
+        let restored: SyncConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.cache_ttl, 300);
+        assert_eq!(restored.default_interval, 30);
+        assert_eq!(restored.live_interval, 5);
+    }
+
+    // ---- AggregatedProject key names ----
+
+    #[test]
+    fn aggregated_project_meta_keys_present() {
+        let p = AggregatedProject {
+            id: "id1".into(),
+            name: "My Project".into(),
+            project_type: "rust".into(),
+            workspace_path: None,
+            depends_on: None,
+            ready_threshold: 2,
+            created_at: 1_000_000,
+            meta_id: "meta-001".into(),
+            source_db: "/path/to/db".into(),
+            source_alias: "work".into(),
+            display_name: "My Project (work)".into(),
+        };
+        let json = serde_json::to_string(&p).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+
+        assert!(v.get("_id").is_some(), "_id key missing");
+        assert!(v.get("_sourceDb").is_some(), "_sourceDb key missing");
+        assert!(v.get("_sourceAlias").is_some(), "_sourceAlias key missing");
+        assert!(v.get("_displayName").is_some(), "_displayName key missing");
+
+        assert_eq!(v["_id"], "meta-001");
+        assert_eq!(v["_sourceDb"], "/path/to/db");
+        assert_eq!(v["_sourceAlias"], "work");
+        assert_eq!(v["_displayName"], "My Project (work)");
+    }
+
+    #[test]
+    fn aggregated_project_roundtrip() {
+        let p = AggregatedProject {
+            id: "proj-1".into(),
+            name: "Test".into(),
+            project_type: "node".into(),
+            workspace_path: Some("/home/user/proj".into()),
+            depends_on: None,
+            ready_threshold: 1,
+            created_at: 9999,
+            meta_id: "m1".into(),
+            source_db: "db.sqlite".into(),
+            source_alias: "local".into(),
+            display_name: "Test (local)".into(),
+        };
+        let json = serde_json::to_string(&p).unwrap();
+        let restored: AggregatedProject = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.id, p.id);
+        assert_eq!(restored.meta_id, "m1");
+        assert_eq!(restored.source_alias, "local");
+        assert_eq!(restored.display_name, "Test (local)");
+        assert_eq!(restored.workspace_path, Some("/home/user/proj".into()));
+    }
+
+    // ---- AggregatedSession._displayStatus optional field ----
+
+    #[test]
+    fn aggregated_session_display_status_absent_when_none() {
+        let s = AggregatedSession {
+            id: "s1".into(),
+            project_id: "p1".into(),
+            session_number: 1,
+            status: SessionStatus::Active,
+            is_initializer: 0,
+            started_at: None,
+            completed_at: None,
+            progress_notes: None,
+            meta_id: "m2".into(),
+            source_db: "db.sqlite".into(),
+            source_alias: "local".into(),
+            agg_project_id: "agg-p1".into(),
+            display_status: None,
+        };
+        let json = serde_json::to_string(&s).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        // _displayStatus should not appear when None
+        assert!(
+            v.get("_displayStatus").is_none(),
+            "_displayStatus should be absent when None, got: {json}"
+        );
+    }
+
+    #[test]
+    fn aggregated_session_display_status_present_when_some() {
+        let s = AggregatedSession {
+            id: "s1".into(),
+            project_id: "p1".into(),
+            session_number: 2,
+            status: SessionStatus::Completed,
+            is_initializer: 0,
+            started_at: Some(100),
+            completed_at: Some(200),
+            progress_notes: None,
+            meta_id: "m3".into(),
+            source_db: "db.sqlite".into(),
+            source_alias: "local".into(),
+            agg_project_id: "agg-p1".into(),
+            display_status: Some(SessionStatus::Completed),
+        };
+        let json = serde_json::to_string(&s).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["_displayStatus"], "completed");
+    }
+
+    // ---- CacheEntry<DashboardStats> generic roundtrip ----
+
+    #[test]
+    fn cache_entry_dashboard_stats_roundtrip() {
+        let mut features_by_status = HashMap::new();
+        features_by_status.insert("pending".to_string(), 5_i64);
+        features_by_status.insert("in_progress".to_string(), 2_i64);
+
+        let mut memories_by_type = HashMap::new();
+        memories_by_type.insert("pattern".to_string(), 10_i64);
+
+        let stats = DashboardStats {
+            total_projects: 3,
+            total_features: 7,
+            features_by_status,
+            total_sessions: 4,
+            active_sessions: 1,
+            total_memories: 10,
+            memories_by_type,
+            total_associations: 6,
+            avg_importance: 0.75,
+            unresolved_issues: 2,
+            database_count: 1,
+        };
+
+        let entry = CacheEntry {
+            data: stats,
+            timestamp: 1_700_000_000,
+            ttl: 300,
+            invalidated_by: vec!["projects".to_string(), "sessions".to_string()],
+        };
+
+        let json = serde_json::to_string(&entry).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+
+        // CacheEntry fields use camelCase
+        assert!(v.get("timestamp").is_some());
+        assert!(v.get("invalidatedBy").is_some());
+        assert_eq!(v["ttl"], 300);
+
+        // Roundtrip
+        let restored: CacheEntry<DashboardStats> = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.timestamp, 1_700_000_000);
+        assert_eq!(restored.data.total_projects, 3);
+        assert_eq!(restored.data.total_features, 7);
+        assert_eq!(restored.data.active_sessions, 1);
+        assert_eq!(restored.invalidated_by, vec!["projects", "sessions"]);
+    }
+
+    // ---- DashboardStats.featuresByStatus HashMap serialization ----
+
+    #[test]
+    fn dashboard_stats_features_by_status_hashmap() {
+        let mut features_by_status = HashMap::new();
+        features_by_status.insert("passed".to_string(), 10_i64);
+        features_by_status.insert("failed".to_string(), 3_i64);
+        features_by_status.insert("blocked".to_string(), 1_i64);
+
+        let stats = DashboardStats {
+            total_projects: 1,
+            total_features: 14,
+            features_by_status,
+            total_sessions: 2,
+            active_sessions: 0,
+            total_memories: 5,
+            memories_by_type: HashMap::new(),
+            total_associations: 0,
+            avg_importance: 0.5,
+            unresolved_issues: 0,
+            database_count: 1,
+        };
+
+        let json = serde_json::to_string(&stats).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+
+        // DashboardStats uses camelCase
+        let fbs = v.get("featuresByStatus").expect("featuresByStatus key missing");
+        assert_eq!(fbs["passed"], 10);
+        assert_eq!(fbs["failed"], 3);
+        assert_eq!(fbs["blocked"], 1);
+
+        // Roundtrip
+        let restored: DashboardStats = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.features_by_status["passed"], 10);
+        assert_eq!(restored.total_projects, 1);
+    }
+
+    // ---- MemoryFilters.tags as Vec<String> deserialization ----
+
+    #[test]
+    fn memory_filters_tags_vec_deserialization() {
+        let json = r#"{"tags": ["rust", "architecture", "pattern"]}"#;
+        let f: MemoryFilters = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            f.tags,
+            Some(vec!["rust".to_string(), "architecture".to_string(), "pattern".to_string()])
+        );
+        assert!(f.source_alias.is_none());
+        assert!(f.project_id.is_none());
+        assert!(f.memory_type.is_none());
+    }
+
+    #[test]
+    fn memory_filters_tags_absent_is_none() {
+        let json = r#"{"minImportance": 0.5}"#;
+        let f: MemoryFilters = serde_json::from_str(json).unwrap();
+        assert!(f.tags.is_none());
+        assert_eq!(f.min_importance, Some(0.5));
+    }
+
+    #[test]
+    fn memory_filters_tags_serialization_roundtrip() {
+        let filters = MemoryFilters {
+            source_alias: Some("local".into()),
+            project_id: None,
+            tags: Some(vec!["rust".into(), "pattern".into()]),
+            memory_type: Some("decision".into()),
+            min_importance: Some(0.7),
+            limit: Some(20),
+        };
+        let json = serde_json::to_string(&filters).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        // Verify camelCase keys
+        assert!(v.get("sourceAlias").is_some());
+        assert!(v.get("minImportance").is_some());
+        assert!(v.get("memoryType").is_some());
+        let tags = v["tags"].as_array().unwrap();
+        assert_eq!(tags.len(), 2);
+        assert_eq!(tags[0], "rust");
+        assert_eq!(tags[1], "pattern");
+    }
+
+    // ---- Base entity struct roundtrips ----
+
+    #[test]
+    fn project_serialize_deserialize_roundtrip() {
+        let p = Project {
+            id: "proj-abc".into(),
+            name: "Conductor Desktop".into(),
+            project_type: "rust".into(),
+            workspace_path: Some("/Users/dev/conductor".into()),
+            depends_on: None,
+            ready_threshold: 2,
+            created_at: 1_700_000_000,
+        };
+        let json = serde_json::to_string(&p).unwrap();
+        let restored: Project = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.id, "proj-abc");
+        assert_eq!(restored.name, "Conductor Desktop");
+        assert_eq!(restored.project_type, "rust");
+        assert_eq!(restored.workspace_path, Some("/Users/dev/conductor".into()));
+        assert!(restored.depends_on.is_none());
+        assert_eq!(restored.ready_threshold, 2);
+        assert_eq!(restored.created_at, 1_700_000_000);
+    }
+
+    #[test]
+    fn session_serialize_deserialize_roundtrip() {
+        let s = Session {
+            id: "sess-1".into(),
+            project_id: "proj-abc".into(),
+            session_number: 3,
+            status: SessionStatus::Active,
+            is_initializer: 0,
+            started_at: Some(1_700_000_100),
+            completed_at: None,
+            progress_notes: Some("Working on tests".into()),
+        };
+        let json = serde_json::to_string(&s).unwrap();
+        let restored: Session = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.id, "sess-1");
+        assert_eq!(restored.session_number, 3);
+        assert!(matches!(restored.status, SessionStatus::Active));
+        assert_eq!(restored.started_at, Some(1_700_000_100));
+        assert!(restored.completed_at.is_none());
+    }
+
+    #[test]
+    fn feature_serialize_deserialize_roundtrip() {
+        let f = Feature {
+            id: "feat-1".into(),
+            project_id: "proj-abc".into(),
+            category: "rust-backend".into(),
+            phase: 2,
+            description: "Port entity types".into(),
+            steps: None,
+            depends_on: None,
+            status: FeatureStatus::InProgress,
+            priority: 1,
+            attempt_count: 0,
+            last_error: None,
+            updated_at: Some(1_700_000_200),
+            session_id: Some("sess-1".into()),
+            commit_hash: None,
+            archive_reason: None,
+        };
+        let json = serde_json::to_string(&f).unwrap();
+        let restored: Feature = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.id, "feat-1");
+        assert_eq!(restored.category, "rust-backend");
+        assert!(matches!(restored.status, FeatureStatus::InProgress));
+        assert_eq!(restored.phase, 2);
+        assert_eq!(restored.session_id, Some("sess-1".into()));
+    }
+
+    #[test]
+    fn memory_serialize_deserialize_roundtrip() {
+        let m = Memory {
+            id: "mem-1".into(),
+            project_id: Some("proj-abc".into()),
+            name: "rust-serde-patterns".into(),
+            content: "Use serde rename_all for camelCase".into(),
+            tags: Some("[\"rust\",\"serde\"]".into()),
+            memory_type: "pattern".into(),
+            importance: 0.9,
+            access_count: 5,
+            created_at: 1_700_000_300,
+            last_accessed_at: Some(1_700_000_400),
+        };
+        let json = serde_json::to_string(&m).unwrap();
+        let restored: Memory = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.id, "mem-1");
+        assert_eq!(restored.importance, 0.9);
+        assert_eq!(restored.memory_type, "pattern");
+        assert_eq!(restored.access_count, 5);
+    }
+
+    #[test]
+    fn memory_association_serialize_deserialize_roundtrip() {
+        let ma = MemoryAssociation {
+            id: "assoc-1".into(),
+            source_id: "mem-1".into(),
+            target_id: "mem-2".into(),
+            relation: MemoryRelation::RelatedTo,
+            created_at: 1_700_000_500,
+        };
+        let json = serde_json::to_string(&ma).unwrap();
+        let restored: MemoryAssociation = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.id, "assoc-1");
+        assert!(matches!(restored.relation, MemoryRelation::RelatedTo));
+
+        // Confirm snake_case
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["relation"], "related_to");
+    }
+
+    #[test]
+    fn handoff_serialize_deserialize_roundtrip() {
+        let h = Handoff {
+            id: "hoff-1".into(),
+            project_id: "proj-abc".into(),
+            session_id: "sess-1".into(),
+            current_task: Some("Writing tests".into()),
+            next_steps: Some("[\"run tests\"]".into()),
+            blockers: None,
+            files_modified: None,
+            git_commit: Some("abc123".into()),
+            created_at: 1_700_000_600,
+        };
+        let json = serde_json::to_string(&h).unwrap();
+        let restored: Handoff = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.id, "hoff-1");
+        assert_eq!(restored.git_commit, Some("abc123".into()));
+        assert!(restored.blockers.is_none());
+    }
+
+    #[test]
+    fn commit_serialize_deserialize_roundtrip() {
+        let c = Commit {
+            id: "commit-1".into(),
+            feature_id: "feat-1".into(),
+            session_id: "sess-1".into(),
+            commit_hash: "deadbeef".into(),
+            message: Some("Add entity types".into()),
+            files_changed: Some("[\"lib.rs\"]".into()),
+            created_at: 1_700_000_700,
+        };
+        let json = serde_json::to_string(&c).unwrap();
+        let restored: Commit = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.commit_hash, "deadbeef");
+        assert_eq!(restored.message, Some("Add entity types".into()));
+    }
+
+    #[test]
+    fn feature_error_serialize_deserialize_roundtrip() {
+        let fe = FeatureError {
+            id: "err-1".into(),
+            feature_id: "feat-1".into(),
+            session_id: "sess-1".into(),
+            error: "compilation failed".into(),
+            error_type: ErrorType::BuildError,
+            stack_trace: None,
+            attempt_number: 2,
+            created_at: 1_700_000_800,
+        };
+        let json = serde_json::to_string(&fe).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["error_type"], "build_error");
+
+        let restored: FeatureError = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.id, "err-1");
+        assert!(matches!(restored.error_type, ErrorType::BuildError));
+        assert_eq!(restored.attempt_number, 2);
+    }
+
+    #[test]
+    fn quality_reflection_serialize_deserialize_roundtrip() {
+        let qr = QualityReflection {
+            id: "qr-1".into(),
+            project_id: "proj-abc".into(),
+            feature_id: Some("feat-1".into()),
+            session_id: None,
+            handoff_id: None,
+            reflection_type: ReflectionType::FeatureComplete,
+            shortcuts_taken: None,
+            tests_skipped: None,
+            tests_removed: None,
+            known_limitations: None,
+            deferred_work: None,
+            technical_debt: None,
+            resolved: 0,
+            resolved_at: None,
+            resolved_notes: None,
+            created_at: 1_700_000_900,
+        };
+        let json = serde_json::to_string(&qr).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["reflection_type"], "feature_complete");
+
+        let restored: QualityReflection = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.id, "qr-1");
+        assert!(matches!(restored.reflection_type, ReflectionType::FeatureComplete));
+        assert_eq!(restored.feature_id, Some("feat-1".into()));
+        assert!(restored.session_id.is_none());
+    }
+
+    // ---- Filter types ----
+
+    #[test]
+    fn feature_filters_camel_case_keys() {
+        let ff = FeatureFilters {
+            source_alias: Some("work".into()),
+            project_id: Some("proj-1".into()),
+            status: Some(FeatureStatus::Passed),
+            include_archived: Some(false),
+            phase: Some(3),
+            category: Some("rust-backend".into()),
+            search: Some("query".into()),
+            limit: Some(50),
+            offset: Some(0),
+        };
+        let json = serde_json::to_string(&ff).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(v.get("sourceAlias").is_some(), "sourceAlias key missing");
+        assert!(v.get("projectId").is_some(), "projectId key missing");
+        assert!(v.get("includeArchived").is_some(), "includeArchived key missing");
+        assert_eq!(v["sourceAlias"], "work");
+        assert_eq!(v["status"], "passed");
+    }
+
+    #[test]
+    fn feature_filters_default_is_all_none() {
+        let ff = FeatureFilters::default();
+        let json = serde_json::to_string(&ff).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        // All optional fields should serialize as null when default
+        assert!(v["sourceAlias"].is_null());
+        assert!(v["projectId"].is_null());
+        assert!(v["status"].is_null());
+    }
+
+    #[test]
+    fn session_filters_roundtrip() {
+        let sf = SessionFilters {
+            source_alias: None,
+            project_id: Some("proj-1".into()),
+            status: Some(SessionStatus::Pending),
+            limit: Some(10),
+        };
+        let json = serde_json::to_string(&sf).unwrap();
+        let restored: SessionFilters = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.project_id, Some("proj-1".into()));
+        assert!(matches!(restored.status, Some(SessionStatus::Pending)));
+        assert_eq!(restored.limit, Some(10));
+    }
+
+    #[test]
+    fn project_filters_roundtrip() {
+        let pf = ProjectFilters {
+            source_alias: Some("local".into()),
+            project_type: Some("rust".into()),
+            search: Some("conductor".into()),
+        };
+        let json = serde_json::to_string(&pf).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(v.get("sourceAlias").is_some());
+        assert!(v.get("projectType").is_some());
+        let restored: ProjectFilters = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.search, Some("conductor".into()));
+    }
+
+    #[test]
+    fn memory_association_filters_roundtrip() {
+        let maf = MemoryAssociationFilters {
+            source_alias: None,
+            memory_id: Some("mem-1".into()),
+            relation: Some(MemoryRelation::PartOf),
+            limit: Some(5),
+        };
+        let json = serde_json::to_string(&maf).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["relation"], "part_of");
+        let restored: MemoryAssociationFilters = serde_json::from_str(&json).unwrap();
+        assert!(matches!(restored.relation, Some(MemoryRelation::PartOf)));
+        assert_eq!(restored.limit, Some(5));
+    }
+
+    #[test]
+    fn quality_filters_roundtrip() {
+        let qf = QualityFilters {
+            source_alias: None,
+            project_id: Some("proj-1".into()),
+            include_resolved: Some(true),
+            reflection_type: Some(ReflectionType::Handoff),
+            limit: None,
+        };
+        let json = serde_json::to_string(&qf).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(v.get("includeResolved").is_some());
+        assert!(v.get("reflectionType").is_some());
+        assert_eq!(v["reflectionType"], "handoff");
+    }
+
+    #[test]
+    fn handoff_filters_roundtrip() {
+        let hf = HandoffFilters {
+            source_alias: Some("dev".into()),
+            project_id: Some("proj-1".into()),
+            session_id: Some("sess-1".into()),
+            limit: Some(3),
+        };
+        let json = serde_json::to_string(&hf).unwrap();
+        let restored: HandoffFilters = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.source_alias, Some("dev".into()));
+        assert_eq!(restored.session_id, Some("sess-1".into()));
+    }
+
+    #[test]
+    fn commit_filters_roundtrip() {
+        let cf = CommitFilters {
+            source_alias: None,
+            project_id: None,
+            session_id: Some("sess-1".into()),
+            feature_id: Some("feat-1".into()),
+            limit: Some(100),
+        };
+        let json = serde_json::to_string(&cf).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(v.get("sessionId").is_some());
+        assert!(v.get("featureId").is_some());
+        let restored: CommitFilters = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.feature_id, Some("feat-1".into()));
+    }
+
+    #[test]
+    fn feature_error_filters_roundtrip() {
+        let fef = FeatureErrorFilters {
+            source_alias: None,
+            project_id: None,
+            session_id: None,
+            feature_id: Some("feat-1".into()),
+            error_type: Some(ErrorType::RuntimeError),
+            limit: Some(10),
+        };
+        let json = serde_json::to_string(&fef).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["errorType"], "runtime_error");
+        let restored: FeatureErrorFilters = serde_json::from_str(&json).unwrap();
+        assert!(matches!(restored.error_type, Some(ErrorType::RuntimeError)));
+    }
+
+    // ---- DatabaseConnection and SyncState ----
+
+    #[test]
+    fn database_connection_camel_case_keys() {
+        let dc = DatabaseConnection {
+            path: "/tmp/test.db".into(),
+            alias: "test".into(),
+            mtime: 1_700_000_000,
+            project_count: 3,
+            is_valid: true,
+        };
+        let json = serde_json::to_string(&dc).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(v.get("projectCount").is_some(), "projectCount key missing");
+        assert!(v.get("isValid").is_some(), "isValid key missing");
+        assert_eq!(v["isValid"], true);
+        assert_eq!(v["projectCount"], 3);
+    }
+
+    #[test]
+    fn sync_state_camel_case_keys() {
+        let ss = SyncState {
+            databases: vec![],
+            last_sync: 1_700_000_000,
+            is_live_mode: false,
+            poll_interval: 30,
+        };
+        let json = serde_json::to_string(&ss).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(v.get("lastSync").is_some());
+        assert!(v.get("isLiveMode").is_some());
+        assert!(v.get("pollInterval").is_some());
+        let restored: SyncState = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.last_sync, 1_700_000_000);
+        assert!(!restored.is_live_mode);
+    }
+
+    // ---- Config full roundtrip ----
+
+    #[test]
+    fn config_full_roundtrip() {
+        let cfg = Config {
+            scan_paths: vec!["/home/user".into(), "/workspace".into()],
+            scan_depth: 3,
+            exclude_patterns: vec!["node_modules".into(), ".git".into()],
+            sync: SyncConfig {
+                default_interval: 60,
+                live_interval: 5,
+                cache_ttl: 600,
+            },
+            theme: Theme::Dark,
+        };
+        let json = serde_json::to_string(&cfg).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(v.get("scanPaths").is_some());
+        assert!(v.get("scanDepth").is_some());
+        assert!(v.get("excludePatterns").is_some());
+        assert!(v["sync"]["cacheTTL"].as_i64().is_some());
+        assert_eq!(v["theme"], "dark");
+
+        let restored: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.scan_depth, 3);
+        assert_eq!(restored.sync.cache_ttl, 600);
+        assert!(matches!(restored.theme, Theme::Dark));
+        assert_eq!(restored.scan_paths.len(), 2);
+    }
+
+    // ---- AggregatedQualityReflection optional computed fields ----
+
+    #[test]
+    fn aggregated_quality_reflection_optional_ids_absent_when_none() {
+        let aqr = AggregatedQualityReflection {
+            id: "aqr-1".into(),
+            project_id: "proj-abc".into(),
+            feature_id: None,
+            session_id: None,
+            handoff_id: None,
+            reflection_type: ReflectionType::SessionComplete,
+            shortcuts_taken: None,
+            tests_skipped: None,
+            tests_removed: None,
+            known_limitations: None,
+            deferred_work: None,
+            technical_debt: None,
+            resolved: 0,
+            resolved_at: None,
+            resolved_notes: None,
+            created_at: 1_700_001_000,
+            meta_id: "m4".into(),
+            source_db: "db.sqlite".into(),
+            source_alias: "local".into(),
+            agg_project_id: "agg-proj-abc".into(),
+            agg_feature_id: None,
+            agg_session_id: None,
+        };
+        let json = serde_json::to_string(&aqr).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        // _featureId and _sessionId should be absent (skip_serializing_if = None)
+        assert!(
+            v.get("_featureId").is_none(),
+            "_featureId should be absent when None"
+        );
+        assert!(
+            v.get("_sessionId").is_none(),
+            "_sessionId should be absent when None"
+        );
+        assert!(v.get("_projectId").is_some());
+        assert_eq!(v["_projectId"], "agg-proj-abc");
+    }
+
+    // ---- AggregatedMemory parsed_tags and effective_importance ----
+
+    #[test]
+    fn aggregated_memory_computed_fields_roundtrip() {
+        let am = AggregatedMemory {
+            id: "mem-1".into(),
+            project_id: Some("proj-1".into()),
+            name: "test-memory".into(),
+            content: "some content".into(),
+            tags: Some("[\"rust\"]".into()),
+            memory_type: "pattern".into(),
+            importance: 0.8,
+            access_count: 3,
+            created_at: 1_700_001_100,
+            last_accessed_at: None,
+            meta_id: "m5".into(),
+            source_db: "db.sqlite".into(),
+            source_alias: "local".into(),
+            agg_project_id: Some("agg-proj-1".into()),
+            parsed_tags: vec!["rust".into()],
+            effective_importance: 0.85,
+            is_legacy: false,
+        };
+        let json = serde_json::to_string(&am).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(v.get("_parsedTags").is_some(), "_parsedTags key missing");
+        assert!(v.get("_effectiveImportance").is_some(), "_effectiveImportance key missing");
+        assert!(v.get("_isLegacy").is_some(), "_isLegacy key missing");
+        assert_eq!(v["_isLegacy"], false);
+
+        let tags = v["_parsedTags"].as_array().unwrap();
+        assert_eq!(tags.len(), 1);
+        assert_eq!(tags[0], "rust");
+
+        let restored: AggregatedMemory = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.effective_importance, 0.85);
+        assert_eq!(restored.parsed_tags, vec!["rust".to_string()]);
+        assert!(!restored.is_legacy);
+    }
+
+    #[test]
+    fn parse_composite_id_normal() {
+        assert_eq!(parse_composite_id("alias:uuid-1234"), Some(("alias", "uuid-1234")));
+    }
+
+    #[test]
+    fn parse_composite_id_multiple_colons() {
+        assert_eq!(parse_composite_id("alias:part1:part2"), Some(("alias", "part1:part2")));
+    }
+
+    #[test]
+    fn parse_composite_id_no_colon() {
+        assert_eq!(parse_composite_id("nocolon"), None);
+    }
+
+    #[test]
+    fn parse_composite_id_empty() {
+        assert_eq!(parse_composite_id(""), None);
+    }
+
+    #[test]
+    fn make_composite_id_basic() {
+        assert_eq!(make_composite_id("myalias", "uuid-1234"), "myalias:uuid-1234");
+    }
+
+    #[test]
+    fn composite_id_roundtrip() {
+        let alias = "test-db";
+        let id = "abc-123-def";
+        let composite = make_composite_id(alias, id);
+        assert_eq!(parse_composite_id(&composite), Some((alias, id)));
+    }
+}
