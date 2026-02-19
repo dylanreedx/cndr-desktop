@@ -13,10 +13,10 @@ conductor-core = { path = "../conductor-core" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 dirs = "6"
-thiserror = "2"
+thiserror = { workspace = true }
 
 [dev-dependencies]
-tempfile = "3"
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

@@ -8,5 +8,17 @@ license = { workspace = true }
 description = "Conductor database layer and persistence"
 publish = false
 
+[dependencies]
+conductor-core = { path = "../conductor-core" }
+rusqlite = { workspace = true }
+dashmap = { workspace = true }
+parking_lot = { workspace = true }
+thiserror = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
 [lints]
 workspace = true
