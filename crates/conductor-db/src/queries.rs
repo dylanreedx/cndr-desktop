@@ -2,12 +2,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::types::ToSql;
 
+use std::collections::HashMap;
+
 use conductor_core::{
     AggregatedCommit, AggregatedFeature, AggregatedFeatureError, AggregatedHandoff,
     AggregatedMemory, AggregatedMemoryAssociation, AggregatedProject, AggregatedQualityReflection,
-    AggregatedSession, CommitFilters, ErrorType, FeatureErrorFilters, FeatureFilters,
-    FeatureStatus, HandoffFilters, MemoryAssociationFilters, MemoryFilters, MemoryRelation,
-    ProjectFilters, QualityFilters, ReflectionType, SessionFilters, SessionStatus,
+    AggregatedSession, CommitFilters, DashboardStats, ErrorType, FeatureErrorFilters,
+    FeatureFilters, FeatureStatus, HandoffFilters, MemoryAssociationFilters, MemoryFilters,
+    MemoryRelation, ProjectFilters, QualityFilters, ReflectionType, SessionFilters, SessionStatus,
     get_effective_session_status, make_composite_id, parse_composite_id,
 };
 
@@ -1303,4 +1305,1744 @@ pub fn query_quality_reflections(
     }
 
     Ok(results)
+}
+
+// ============================================================
+// 10. QUERY STATS
+// ============================================================
+
+pub fn query_stats(pool: &ConnectionPool) -> DbResult<DashboardStats> {
+    let databases = pool.get_active_databases();
+    let database_count = databases.len() as i64;
+
+    let mut total_projects: i64 = 0;
+    let mut total_features: i64 = 0;
+    let mut features_by_status: HashMap<String, i64> = HashMap::new();
+    let mut total_sessions: i64 = 0;
+    let mut active_sessions: i64 = 0;
+    let mut total_memories: i64 = 0;
+    let mut memories_by_type: HashMap<String, i64> = HashMap::new();
+    let mut total_associations: i64 = 0;
+    let mut importance_sum: f64 = 0.0;
+    let mut importance_count: i64 = 0;
+    let mut unresolved_issues: i64 = 0;
+
+    for db in databases {
+        let is_v2 = db.schema_version == SchemaVersion::V2;
+
+        db.with_conn(|conn| {
+            // Total projects
+            let count: i64 =
+                conn.query_row("SELECT COUNT(*) FROM projects", [], |row| row.get(0))?;
+            total_projects += count;
+
+            // Total features
+            let count: i64 =
+                conn.query_row("SELECT COUNT(*) FROM features", [], |row| row.get(0))?;
+            total_features += count;
+
+            // Features by status
+            {
+                let mut stmt =
+                    conn.prepare("SELECT status, COUNT(*) FROM features GROUP BY status")?;
+                let rows = stmt.query_map([], |row| {
+                    let status: String = row.get(0)?;
+                    let cnt: i64 = row.get(1)?;
+                    Ok((status, cnt))
+                })?;
+                for row in rows {
+                    let (status, cnt) = row?;
+                    *features_by_status.entry(status).or_insert(0) += cnt;
+                }
+            }
+
+            // Total sessions
+            let count: i64 =
+                conn.query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))?;
+            total_sessions += count;
+
+            // Active sessions
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM sessions WHERE status = 'active'",
+                [],
+                |row| row.get(0),
+            )?;
+            active_sessions += count;
+
+            // Total memories
+            let db_memory_count: i64 =
+                conn.query_row("SELECT COUNT(*) FROM memories", [], |row| row.get(0))?;
+            total_memories += db_memory_count;
+
+            if is_v2 {
+                // Memories by type (V2)
+                {
+                    let mut stmt = conn
+                        .prepare("SELECT memory_type, COUNT(*) FROM memories GROUP BY memory_type")?;
+                    let rows = stmt.query_map([], |row| {
+                        let mt: String = row.get(0)?;
+                        let cnt: i64 = row.get(1)?;
+                        Ok((mt, cnt))
+                    })?;
+                    for row in rows {
+                        let (mt, cnt) = row?;
+                        *memories_by_type.entry(mt).or_insert(0) += cnt;
+                    }
+                }
+
+                // Importance stats (V2)
+                let (cnt, sum): (i64, f64) = conn.query_row(
+                    "SELECT COUNT(*), COALESCE(SUM(importance), 0.0) FROM memories",
+                    [],
+                    |row| {
+                        let cnt: i64 = row.get(0)?;
+                        let sum: f64 = row.get(1)?;
+                        Ok((cnt, sum))
+                    },
+                )?;
+                importance_count += cnt;
+                importance_sum += sum;
+
+                // Memory associations (V2)
+                let count: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM memory_associations",
+                    [],
+                    |row| row.get(0),
+                )?;
+                total_associations += count;
+            } else {
+                // V1: all memories fall under "general"
+                *memories_by_type.entry("general".to_string()).or_insert(0) += db_memory_count;
+
+                // V1: importance stored as integer (0-10), normalize by /10.0; NULL treated as 0.5
+                let mut stmt = conn.prepare(
+                    "SELECT COUNT(importance), COALESCE(SUM(importance), 0) FROM memories",
+                )?;
+                let (cnt, raw_sum): (i64, i64) = stmt.query_row([], |row| {
+                    let cnt: i64 = row.get(0)?;
+                    let sum: i64 = row.get(1)?;
+                    Ok((cnt, sum))
+                })?;
+                // Memories with NULL importance are legacy — treat as 0.5 each
+                let null_count = db_memory_count - cnt;
+                importance_count += db_memory_count;
+                importance_sum += raw_sum as f64 / 10.0 + null_count as f64 * 0.5;
+            }
+
+            // Unresolved quality issues
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM quality_reflections WHERE resolved = 0",
+                [],
+                |row| row.get(0),
+            )?;
+            unresolved_issues += count;
+
+            Ok(())
+        })?;
+    }
+
+    let avg_importance = if importance_count > 0 {
+        importance_sum / importance_count as f64
+    } else {
+        0.0
+    };
+
+    Ok(DashboardStats {
+        total_projects,
+        total_features,
+        features_by_status,
+        total_sessions,
+        active_sessions,
+        total_memories,
+        memories_by_type,
+        total_associations,
+        avg_importance,
+        unresolved_issues,
+        database_count,
+    })
+}
+
+// ============================================================
+// TESTS
+// ============================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+    use tempfile::NamedTempFile;
+
+    // =========================================================
+    // TEST DB INFRASTRUCTURE
+    // =========================================================
+
+    /// Create a V2 test database file with all tables
+    fn create_v2_db() -> NamedTempFile {
+        let f = NamedTempFile::new().unwrap();
+        let conn = Connection::open(f.path()).unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE projects (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                project_type TEXT NOT NULL DEFAULT 'rust',
+                workspace_path TEXT,
+                depends_on TEXT,
+                ready_threshold INTEGER NOT NULL DEFAULT 2,
+                created_at INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                session_number INTEGER NOT NULL DEFAULT 1,
+                status TEXT NOT NULL DEFAULT 'pending',
+                is_initializer INTEGER NOT NULL DEFAULT 0,
+                started_at INTEGER,
+                completed_at INTEGER,
+                progress_notes TEXT
+            );
+            CREATE TABLE features (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                category TEXT NOT NULL DEFAULT 'general',
+                phase INTEGER NOT NULL DEFAULT 1,
+                description TEXT NOT NULL DEFAULT '',
+                steps TEXT,
+                depends_on TEXT,
+                status TEXT NOT NULL DEFAULT 'pending',
+                priority INTEGER NOT NULL DEFAULT 0,
+                attempt_count INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
+                updated_at INTEGER,
+                session_id TEXT,
+                commit_hash TEXT,
+                archive_reason TEXT
+            );
+            CREATE TABLE memories (
+                id TEXT PRIMARY KEY,
+                project_id TEXT,
+                name TEXT NOT NULL,
+                content TEXT NOT NULL DEFAULT '',
+                tags TEXT,
+                memory_type TEXT NOT NULL DEFAULT 'general',
+                importance REAL NOT NULL DEFAULT 0.5,
+                access_count INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL DEFAULT 0,
+                last_accessed_at INTEGER
+            );
+            CREATE TABLE memory_associations (
+                id TEXT PRIMARY KEY,
+                source_id TEXT NOT NULL,
+                target_id TEXT NOT NULL,
+                relation TEXT NOT NULL DEFAULT 'related_to',
+                created_at INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE handoffs (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                current_task TEXT,
+                next_steps TEXT,
+                blockers TEXT,
+                files_modified TEXT,
+                git_commit TEXT,
+                created_at INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE commits (
+                id TEXT PRIMARY KEY,
+                feature_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                commit_hash TEXT NOT NULL,
+                message TEXT,
+                files_changed TEXT,
+                created_at INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE feature_errors (
+                id TEXT PRIMARY KEY,
+                feature_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                error TEXT NOT NULL DEFAULT '',
+                error_type TEXT NOT NULL DEFAULT 'other',
+                stack_trace TEXT,
+                attempt_number INTEGER NOT NULL DEFAULT 1,
+                created_at INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE quality_reflections (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                feature_id TEXT,
+                session_id TEXT,
+                handoff_id TEXT,
+                reflection_type TEXT NOT NULL DEFAULT 'feature_complete',
+                shortcuts_taken TEXT,
+                tests_skipped TEXT,
+                tests_removed TEXT,
+                known_limitations TEXT,
+                deferred_work TEXT,
+                technical_debt TEXT,
+                resolved INTEGER NOT NULL DEFAULT 0,
+                resolved_at INTEGER,
+                resolved_notes TEXT,
+                created_at INTEGER NOT NULL DEFAULT 0
+            );
+            ",
+        )
+        .unwrap();
+        f
+    }
+
+    /// Create a V1 test database file (projects + memories with integer importance, no associations)
+    fn create_v1_db() -> NamedTempFile {
+        let f = NamedTempFile::new().unwrap();
+        let conn = Connection::open(f.path()).unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE projects (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                project_type TEXT NOT NULL DEFAULT 'rust',
+                workspace_path TEXT,
+                depends_on TEXT,
+                ready_threshold INTEGER NOT NULL DEFAULT 2,
+                created_at INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                session_number INTEGER NOT NULL DEFAULT 1,
+                status TEXT NOT NULL DEFAULT 'pending',
+                is_initializer INTEGER NOT NULL DEFAULT 0,
+                started_at INTEGER,
+                completed_at INTEGER,
+                progress_notes TEXT
+            );
+            CREATE TABLE features (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                category TEXT NOT NULL DEFAULT 'general',
+                phase INTEGER NOT NULL DEFAULT 1,
+                description TEXT NOT NULL DEFAULT '',
+                steps TEXT,
+                depends_on TEXT,
+                status TEXT NOT NULL DEFAULT 'pending',
+                priority INTEGER NOT NULL DEFAULT 0,
+                attempt_count INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
+                updated_at INTEGER,
+                session_id TEXT,
+                commit_hash TEXT,
+                archive_reason TEXT
+            );
+            CREATE TABLE memories (
+                id TEXT PRIMARY KEY,
+                project_id TEXT,
+                name TEXT NOT NULL,
+                content TEXT NOT NULL DEFAULT '',
+                importance INTEGER
+            );
+            CREATE TABLE handoffs (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                current_task TEXT,
+                next_steps TEXT,
+                blockers TEXT,
+                files_modified TEXT,
+                git_commit TEXT,
+                created_at INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE commits (
+                id TEXT PRIMARY KEY,
+                feature_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                commit_hash TEXT NOT NULL,
+                message TEXT,
+                files_changed TEXT,
+                created_at INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE feature_errors (
+                id TEXT PRIMARY KEY,
+                feature_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                error TEXT NOT NULL DEFAULT '',
+                error_type TEXT NOT NULL DEFAULT 'other',
+                stack_trace TEXT,
+                attempt_number INTEGER NOT NULL DEFAULT 1,
+                created_at INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE quality_reflections (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                feature_id TEXT,
+                session_id TEXT,
+                handoff_id TEXT,
+                reflection_type TEXT NOT NULL DEFAULT 'feature_complete',
+                shortcuts_taken TEXT,
+                tests_skipped TEXT,
+                tests_removed TEXT,
+                known_limitations TEXT,
+                deferred_work TEXT,
+                technical_debt TEXT,
+                resolved INTEGER NOT NULL DEFAULT 0,
+                resolved_at INTEGER,
+                resolved_notes TEXT,
+                created_at INTEGER NOT NULL DEFAULT 0
+            );
+            ",
+        )
+        .unwrap();
+        f
+    }
+
+    /// Open a database file with a ConnectionPool
+    fn open_pool(db_file: &NamedTempFile) -> ConnectionPool {
+        let pool = ConnectionPool::new();
+        pool.open_database(db_file.path()).unwrap();
+        pool
+    }
+
+    // ---- Insert helpers ----
+
+    fn insert_project(conn: &Connection, id: &str, name: &str, project_type: &str) {
+        conn.execute(
+            "INSERT INTO projects (id, name, project_type, created_at) VALUES (?1, ?2, ?3, 0)",
+            rusqlite::params![id, name, project_type],
+        )
+        .unwrap();
+    }
+
+    fn insert_session(conn: &Connection, id: &str, project_id: &str, status: &str) {
+        conn.execute(
+            "INSERT INTO sessions (id, project_id, session_number, status) VALUES (?1, ?2, 1, ?3)",
+            rusqlite::params![id, project_id, status],
+        )
+        .unwrap();
+    }
+
+    fn insert_feature(conn: &Connection, id: &str, project_id: &str, status: &str) {
+        conn.execute(
+            "INSERT INTO features (id, project_id, category, phase, description, status) VALUES (?1, ?2, 'general', 1, 'Test feature', ?3)",
+            rusqlite::params![id, project_id, status],
+        )
+        .unwrap();
+    }
+
+    fn insert_memory_v2(
+        conn: &Connection,
+        id: &str,
+        project_id: Option<&str>,
+        name: &str,
+        memory_type: &str,
+        importance: f64,
+        tags: Option<&str>,
+    ) {
+        conn.execute(
+            "INSERT INTO memories (id, project_id, name, content, memory_type, importance, tags, created_at) VALUES (?1, ?2, ?3, 'content', ?4, ?5, ?6, 1000)",
+            rusqlite::params![id, project_id, name, memory_type, importance, tags],
+        )
+        .unwrap();
+    }
+
+    fn insert_memory_v1(
+        conn: &Connection,
+        id: &str,
+        project_id: Option<&str>,
+        name: &str,
+        importance: Option<i64>,
+    ) {
+        conn.execute(
+            "INSERT INTO memories (id, project_id, name, content, importance) VALUES (?1, ?2, ?3, 'content', ?4)",
+            rusqlite::params![id, project_id, name, importance],
+        )
+        .unwrap();
+    }
+
+    fn insert_memory_association(
+        conn: &Connection,
+        id: &str,
+        source_id: &str,
+        target_id: &str,
+        relation: &str,
+    ) {
+        conn.execute(
+            "INSERT INTO memory_associations (id, source_id, target_id, relation, created_at) VALUES (?1, ?2, ?3, ?4, 1000)",
+            rusqlite::params![id, source_id, target_id, relation],
+        )
+        .unwrap();
+    }
+
+    fn insert_handoff(conn: &Connection, id: &str, project_id: &str, session_id: &str) {
+        conn.execute(
+            "INSERT INTO handoffs (id, project_id, session_id, created_at) VALUES (?1, ?2, ?3, 1000)",
+            rusqlite::params![id, project_id, session_id],
+        )
+        .unwrap();
+    }
+
+    fn insert_commit(
+        conn: &Connection,
+        id: &str,
+        feature_id: &str,
+        session_id: &str,
+        commit_hash: &str,
+    ) {
+        conn.execute(
+            "INSERT INTO commits (id, feature_id, session_id, commit_hash, created_at) VALUES (?1, ?2, ?3, ?4, 1000)",
+            rusqlite::params![id, feature_id, session_id, commit_hash],
+        )
+        .unwrap();
+    }
+
+    fn insert_feature_error(
+        conn: &Connection,
+        id: &str,
+        feature_id: &str,
+        session_id: &str,
+        error_type: &str,
+    ) {
+        conn.execute(
+            "INSERT INTO feature_errors (id, feature_id, session_id, error, error_type, attempt_number, created_at) VALUES (?1, ?2, ?3, 'some error', ?4, 1, 1000)",
+            rusqlite::params![id, feature_id, session_id, error_type],
+        )
+        .unwrap();
+    }
+
+    fn insert_quality_reflection(
+        conn: &Connection,
+        id: &str,
+        project_id: &str,
+        reflection_type: &str,
+        resolved: i64,
+    ) {
+        conn.execute(
+            "INSERT INTO quality_reflections (id, project_id, reflection_type, resolved, created_at) VALUES (?1, ?2, ?3, ?4, 1000)",
+            rusqlite::params![id, project_id, reflection_type, resolved],
+        )
+        .unwrap();
+    }
+
+    /// Write to a DB file through a write connection (pool opens read-only)
+    fn with_write_conn(db_file: &NamedTempFile, f: impl FnOnce(&Connection)) {
+        let conn = Connection::open(db_file.path()).unwrap();
+        f(&conn);
+    }
+
+    // =========================================================
+    // HELPER FUNCTION TESTS
+    // =========================================================
+
+    // --- build_where ---
+
+    #[test]
+    fn build_where_empty_conditions_returns_empty() {
+        assert_eq!(build_where(&[]), "");
+    }
+
+    #[test]
+    fn build_where_single_condition() {
+        let conditions = vec!["status = ?".to_string()];
+        assert_eq!(build_where(&conditions), " WHERE status = ?");
+    }
+
+    #[test]
+    fn build_where_multiple_conditions_joined_with_and() {
+        let conditions = vec![
+            "status = ?".to_string(),
+            "project_id = ?".to_string(),
+            "phase = ?".to_string(),
+        ];
+        assert_eq!(
+            build_where(&conditions),
+            " WHERE status = ? AND project_id = ? AND phase = ?"
+        );
+    }
+
+    // --- extract_local_id ---
+
+    #[test]
+    fn extract_local_id_matching_alias() {
+        assert_eq!(extract_local_id("myalias:uuid-123", "myalias"), Some("uuid-123"));
+    }
+
+    #[test]
+    fn extract_local_id_mismatched_alias_returns_none() {
+        assert_eq!(extract_local_id("otheralias:uuid-123", "myalias"), None);
+    }
+
+    #[test]
+    fn extract_local_id_no_colon_returns_none() {
+        assert_eq!(extract_local_id("nocolon", "myalias"), None);
+    }
+
+    #[test]
+    fn extract_local_id_preserves_colons_in_id() {
+        // split_once splits on first colon only, so extra colons go into the ID
+        assert_eq!(extract_local_id("alias:a:b:c", "alias"), Some("a:b:c"));
+    }
+
+    // --- parse_feature_status ---
+
+    #[test]
+    fn parse_feature_status_all_variants() {
+        assert!(matches!(parse_feature_status("pending"), FeatureStatus::Pending));
+        assert!(matches!(parse_feature_status("in_progress"), FeatureStatus::InProgress));
+        assert!(matches!(parse_feature_status("passed"), FeatureStatus::Passed));
+        assert!(matches!(parse_feature_status("failed"), FeatureStatus::Failed));
+        assert!(matches!(parse_feature_status("blocked"), FeatureStatus::Blocked));
+        assert!(matches!(parse_feature_status("archived"), FeatureStatus::Archived));
+    }
+
+    #[test]
+    fn parse_feature_status_unknown_defaults_to_pending() {
+        assert!(matches!(parse_feature_status("unknown_xyz"), FeatureStatus::Pending));
+        assert!(matches!(parse_feature_status(""), FeatureStatus::Pending));
+    }
+
+    // --- parse_session_status ---
+
+    #[test]
+    fn parse_session_status_all_variants() {
+        assert!(matches!(parse_session_status("active"), SessionStatus::Active));
+        assert!(matches!(parse_session_status("completed"), SessionStatus::Completed));
+        assert!(matches!(parse_session_status("pending"), SessionStatus::Pending));
+    }
+
+    #[test]
+    fn parse_session_status_unknown_defaults_to_pending() {
+        assert!(matches!(parse_session_status("bogus"), SessionStatus::Pending));
+    }
+
+    // --- parse_memory_relation ---
+
+    #[test]
+    fn parse_memory_relation_all_variants() {
+        assert!(matches!(parse_memory_relation("updates"), MemoryRelation::Updates));
+        assert!(matches!(parse_memory_relation("contradicts"), MemoryRelation::Contradicts));
+        assert!(matches!(parse_memory_relation("related_to"), MemoryRelation::RelatedTo));
+        assert!(matches!(parse_memory_relation("part_of"), MemoryRelation::PartOf));
+    }
+
+    #[test]
+    fn parse_memory_relation_unknown_defaults_to_related_to() {
+        assert!(matches!(parse_memory_relation("unknown"), MemoryRelation::RelatedTo));
+    }
+
+    // --- parse_error_type ---
+
+    #[test]
+    fn parse_error_type_all_variants() {
+        assert!(matches!(parse_error_type("test_failure"), ErrorType::TestFailure));
+        assert!(matches!(parse_error_type("build_error"), ErrorType::BuildError));
+        assert!(matches!(parse_error_type("runtime_error"), ErrorType::RuntimeError));
+        assert!(matches!(parse_error_type("blocked"), ErrorType::Blocked));
+        assert!(matches!(parse_error_type("other"), ErrorType::Other));
+    }
+
+    #[test]
+    fn parse_error_type_unknown_defaults_to_other() {
+        assert!(matches!(parse_error_type("mystery"), ErrorType::Other));
+    }
+
+    // --- parse_reflection_type ---
+
+    #[test]
+    fn parse_reflection_type_all_variants() {
+        assert!(matches!(
+            parse_reflection_type("session_complete"),
+            ReflectionType::SessionComplete
+        ));
+        assert!(matches!(parse_reflection_type("handoff"), ReflectionType::Handoff));
+        assert!(matches!(
+            parse_reflection_type("feature_complete"),
+            ReflectionType::FeatureComplete
+        ));
+    }
+
+    #[test]
+    fn parse_reflection_type_unknown_defaults_to_feature_complete() {
+        assert!(matches!(parse_reflection_type("bogus"), ReflectionType::FeatureComplete));
+    }
+
+    // =========================================================
+    // QUERY_PROJECTS TESTS
+    // =========================================================
+
+    #[test]
+    fn query_projects_empty_returns_empty() {
+        let db = create_v2_db();
+        let pool = open_pool(&db);
+        let results = query_projects(&pool, &ProjectFilters::default()).unwrap();
+        assert!(results.is_empty());
+    }
+
+    #[test]
+    fn query_projects_returns_all() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Alpha", "rust");
+            insert_project(conn, "p2", "Beta", "node");
+        });
+        let pool = open_pool(&db);
+        let results = query_projects(&pool, &ProjectFilters::default()).unwrap();
+        assert_eq!(results.len(), 2);
+    }
+
+    #[test]
+    fn query_projects_meta_id_format_is_alias_colon_id() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "proj-uuid-1", "MyProject", "rust");
+        });
+        let pool = open_pool(&db);
+        let results = query_projects(&pool, &ProjectFilters::default()).unwrap();
+        assert_eq!(results.len(), 1);
+        let p = &results[0];
+        // meta_id should be "alias:proj-uuid-1"
+        assert!(p.meta_id.ends_with(":proj-uuid-1"), "meta_id: {}", p.meta_id);
+        assert!(p.meta_id.contains(':'));
+    }
+
+    #[test]
+    fn query_projects_display_name_format() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Conductor", "rust");
+        });
+        let pool = open_pool(&db);
+        let results = query_projects(&pool, &ProjectFilters::default()).unwrap();
+        assert_eq!(results.len(), 1);
+        let p = &results[0];
+        // display_name should be "name (alias)"
+        assert!(
+            p.display_name.starts_with("Conductor ("),
+            "display_name: {}",
+            p.display_name
+        );
+        assert!(p.display_name.ends_with(')'));
+    }
+
+    #[test]
+    fn query_projects_filter_by_project_type() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Rust Project", "rust");
+            insert_project(conn, "p2", "Node Project", "node");
+        });
+        let pool = open_pool(&db);
+        let filters = ProjectFilters {
+            project_type: Some("rust".to_string()),
+            ..Default::default()
+        };
+        let results = query_projects(&pool, &filters).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].project_type, "rust");
+    }
+
+    #[test]
+    fn query_projects_filter_by_search() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "conductor-desktop", "rust");
+            insert_project(conn, "p2", "unrelated-project", "node");
+        });
+        let pool = open_pool(&db);
+        let filters = ProjectFilters {
+            search: Some("conductor".to_string()),
+            ..Default::default()
+        };
+        let results = query_projects(&pool, &filters).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].name, "conductor-desktop");
+    }
+
+    #[test]
+    fn query_projects_source_alias_filter_skips_other_dbs() {
+        // Open one DB with projects and use a non-existent alias to verify filtering
+        let db1 = create_v2_db();
+        with_write_conn(&db1, |conn| {
+            insert_project(conn, "p1", "DB1 Project", "rust");
+        });
+        let pool = ConnectionPool::new();
+        let db1_conn = pool.open_database(db1.path()).unwrap();
+        let real_alias = db1_conn.alias.clone();
+
+        // Filter with the actual alias — should return the project
+        let filters_real = ProjectFilters {
+            source_alias: Some(real_alias.clone()),
+            ..Default::default()
+        };
+        let results_real = query_projects(&pool, &filters_real).unwrap();
+        assert_eq!(results_real.len(), 1, "Expected 1 result with correct alias");
+        assert_eq!(results_real[0].name, "DB1 Project");
+
+        // Filter with a non-existent alias — should return nothing
+        let filters_none = ProjectFilters {
+            source_alias: Some("definitely-nonexistent-alias-xyz".to_string()),
+            ..Default::default()
+        };
+        let results_none = query_projects(&pool, &filters_none).unwrap();
+        assert!(
+            results_none.is_empty(),
+            "Expected 0 results with wrong alias, got: {}",
+            results_none.len()
+        );
+    }
+
+    // =========================================================
+    // QUERY_FEATURES TESTS
+    // =========================================================
+
+    #[test]
+    fn query_features_empty_returns_empty() {
+        let db = create_v2_db();
+        let pool = open_pool(&db);
+        let results = query_features(&pool, &FeatureFilters::default()).unwrap();
+        assert!(results.is_empty());
+    }
+
+    #[test]
+    fn query_features_returns_non_archived_by_default() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_feature(conn, "f1", "p1", "pending");
+            insert_feature(conn, "f2", "p1", "archived");
+        });
+        let pool = open_pool(&db);
+        let results = query_features(&pool, &FeatureFilters::default()).unwrap();
+        // archived should be excluded by default
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, "f1");
+    }
+
+    #[test]
+    fn query_features_include_archived_true_returns_all() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_feature(conn, "f1", "p1", "pending");
+            insert_feature(conn, "f2", "p1", "archived");
+        });
+        let pool = open_pool(&db);
+        let filters = FeatureFilters {
+            include_archived: Some(true),
+            ..Default::default()
+        };
+        let results = query_features(&pool, &filters).unwrap();
+        assert_eq!(results.len(), 2);
+    }
+
+    #[test]
+    fn query_features_status_filter() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_feature(conn, "f1", "p1", "pending");
+            insert_feature(conn, "f2", "p1", "in_progress");
+            insert_feature(conn, "f3", "p1", "passed");
+        });
+        let pool = open_pool(&db);
+        let filters = FeatureFilters {
+            status: Some(FeatureStatus::InProgress),
+            ..Default::default()
+        };
+        let results = query_features(&pool, &filters).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, "f2");
+    }
+
+    #[test]
+    fn query_features_meta_id_format() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "proj-1", "Project", "rust");
+            insert_feature(conn, "feat-uuid", "proj-1", "pending");
+        });
+        let pool = open_pool(&db);
+        let results = query_features(&pool, &FeatureFilters::default()).unwrap();
+        assert_eq!(results.len(), 1);
+        let f = &results[0];
+        assert!(f.meta_id.ends_with(":feat-uuid"), "meta_id: {}", f.meta_id);
+        // agg_project_id should have the same alias prefix as meta_id
+        let alias: String = f.meta_id.split(':').next().unwrap().to_string();
+        assert!(f.agg_project_id.starts_with(&format!("{alias}:")));
+    }
+
+    #[test]
+    fn query_features_project_id_filter_uses_local_id() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "proj-a", "Project A", "rust");
+            insert_project(conn, "proj-b", "Project B", "rust");
+            insert_feature(conn, "f1", "proj-a", "pending");
+            insert_feature(conn, "f2", "proj-b", "pending");
+        });
+        let pool = open_pool(&db);
+        let db_conn = pool.get_active_databases();
+        assert_eq!(db_conn.len(), 1);
+        let alias = &db_conn[0].alias;
+        let composite_pid = make_composite_id(alias, "proj-a");
+
+        let filters = FeatureFilters {
+            project_id: Some(composite_pid),
+            ..Default::default()
+        };
+        let results = query_features(&pool, &filters).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, "f1");
+    }
+
+    #[test]
+    fn query_features_project_id_wrong_alias_skips_db() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_feature(conn, "f1", "p1", "pending");
+        });
+        let pool = open_pool(&db);
+        // Use a composite id with a different alias
+        let filters = FeatureFilters {
+            project_id: Some("wrong-alias:p1".to_string()),
+            ..Default::default()
+        };
+        let results = query_features(&pool, &filters).unwrap();
+        assert!(results.is_empty());
+    }
+
+    #[test]
+    fn query_features_limit_applied() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            for i in 0..5 {
+                insert_feature(conn, &format!("f{i}"), "p1", "pending");
+            }
+        });
+        let pool = open_pool(&db);
+        let filters = FeatureFilters {
+            limit: Some(3),
+            ..Default::default()
+        };
+        let results = query_features(&pool, &filters).unwrap();
+        assert_eq!(results.len(), 3);
+    }
+
+    // =========================================================
+    // QUERY_SESSIONS TESTS
+    // =========================================================
+
+    #[test]
+    fn query_sessions_empty_returns_empty() {
+        let db = create_v2_db();
+        let pool = open_pool(&db);
+        let results = query_sessions(&pool, &SessionFilters::default()).unwrap();
+        assert!(results.is_empty());
+    }
+
+    #[test]
+    fn query_sessions_returns_all() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_session(conn, "s1", "p1", "active");
+            insert_session(conn, "s2", "p1", "completed");
+        });
+        let pool = open_pool(&db);
+        let results = query_sessions(&pool, &SessionFilters::default()).unwrap();
+        assert_eq!(results.len(), 2);
+    }
+
+    #[test]
+    fn query_sessions_meta_id_format() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_session(conn, "sess-uuid", "p1", "active");
+        });
+        let pool = open_pool(&db);
+        let results = query_sessions(&pool, &SessionFilters::default()).unwrap();
+        assert_eq!(results.len(), 1);
+        let s = &results[0];
+        assert!(s.meta_id.ends_with(":sess-uuid"), "meta_id: {}", s.meta_id);
+    }
+
+    #[test]
+    fn query_sessions_display_status_set_for_stale_active() {
+        let db = create_v2_db();
+        // Insert an active session with started_at far in the past (stale)
+        let stale_time: i64 = 0; // Unix epoch, definitely stale
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            conn.execute(
+                "INSERT INTO sessions (id, project_id, session_number, status, is_initializer, started_at) VALUES ('s1', 'p1', 1, 'active', 0, ?1)",
+                rusqlite::params![stale_time],
+            ).unwrap();
+        });
+        let pool = open_pool(&db);
+        let results = query_sessions(&pool, &SessionFilters::default()).unwrap();
+        assert_eq!(results.len(), 1);
+        let s = &results[0];
+        // Stale active session should have display_status = Some(Completed)
+        assert!(
+            s.display_status.is_some(),
+            "Expected display_status to be Some for stale active session"
+        );
+        assert!(matches!(s.display_status, Some(SessionStatus::Completed)));
+    }
+
+    #[test]
+    fn query_sessions_display_status_none_for_fresh_active() {
+        let db = create_v2_db();
+        let now_secs = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            conn.execute(
+                "INSERT INTO sessions (id, project_id, session_number, status, is_initializer, started_at) VALUES ('s1', 'p1', 1, 'active', 0, ?1)",
+                rusqlite::params![now_secs],
+            ).unwrap();
+        });
+        let pool = open_pool(&db);
+        let results = query_sessions(&pool, &SessionFilters::default()).unwrap();
+        assert_eq!(results.len(), 1);
+        // Fresh active session should have no display_status override
+        assert!(
+            results[0].display_status.is_none(),
+            "display_status should be None for fresh session"
+        );
+    }
+
+    #[test]
+    fn query_sessions_filter_by_project_id() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "proj-a", "Project A", "rust");
+            insert_project(conn, "proj-b", "Project B", "rust");
+            insert_session(conn, "s1", "proj-a", "active");
+            insert_session(conn, "s2", "proj-b", "active");
+        });
+        let pool = open_pool(&db);
+        let alias = pool.get_active_databases()[0].alias.clone();
+        let composite_pid = make_composite_id(&alias, "proj-a");
+        let filters = SessionFilters {
+            project_id: Some(composite_pid),
+            ..Default::default()
+        };
+        let results = query_sessions(&pool, &filters).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, "s1");
+    }
+
+    // =========================================================
+    // QUERY_MEMORIES TESTS
+    // =========================================================
+
+    #[test]
+    fn query_memories_v2_empty_returns_empty() {
+        let db = create_v2_db();
+        let pool = open_pool(&db);
+        let results = query_memories(&pool, &MemoryFilters::default()).unwrap();
+        assert!(results.is_empty());
+    }
+
+    #[test]
+    fn query_memories_v2_returns_all_columns() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_memory_v2(conn, "m1", None, "test-memory", "pattern", 0.8, Some("[\"rust\"]"));
+        });
+        let pool = open_pool(&db);
+        let results = query_memories(&pool, &MemoryFilters::default()).unwrap();
+        assert_eq!(results.len(), 1);
+        let m = &results[0];
+        assert_eq!(m.memory_type, "pattern");
+        assert!((m.importance - 0.8).abs() < f64::EPSILON);
+        assert_eq!(m.tags, Some("[\"rust\"]".to_string()));
+        assert!(!m.is_legacy);
+        assert_eq!(m.created_at, 1000);
+    }
+
+    #[test]
+    fn query_memories_v2_parsed_tags() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_memory_v2(conn, "m1", None, "mem", "general", 0.5, Some("[\"a\",\"b\"]"));
+        });
+        let pool = open_pool(&db);
+        let results = query_memories(&pool, &MemoryFilters::default()).unwrap();
+        assert_eq!(results[0].parsed_tags, vec!["a".to_string(), "b".to_string()]);
+    }
+
+    #[test]
+    fn query_memories_v2_meta_id_format() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_memory_v2(conn, "mem-uuid", None, "mem", "general", 0.5, None);
+        });
+        let pool = open_pool(&db);
+        let results = query_memories(&pool, &MemoryFilters::default()).unwrap();
+        let m = &results[0];
+        assert!(m.meta_id.ends_with(":mem-uuid"), "meta_id: {}", m.meta_id);
+    }
+
+    #[test]
+    fn query_memories_v2_filter_by_memory_type() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_memory_v2(conn, "m1", None, "mem1", "pattern", 0.5, None);
+            insert_memory_v2(conn, "m2", None, "mem2", "decision", 0.5, None);
+        });
+        let pool = open_pool(&db);
+        let filters = MemoryFilters {
+            memory_type: Some("pattern".to_string()),
+            ..Default::default()
+        };
+        let results = query_memories(&pool, &filters).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, "m1");
+    }
+
+    #[test]
+    fn query_memories_v2_filter_by_min_importance() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_memory_v2(conn, "m1", None, "low", "general", 0.3, None);
+            insert_memory_v2(conn, "m2", None, "high", "general", 0.9, None);
+        });
+        let pool = open_pool(&db);
+        let filters = MemoryFilters {
+            min_importance: Some(0.7),
+            ..Default::default()
+        };
+        let results = query_memories(&pool, &filters).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, "m2");
+    }
+
+    #[test]
+    fn query_memories_v2_filter_by_tags() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_memory_v2(
+                conn,
+                "m1",
+                None,
+                "rust-mem",
+                "general",
+                0.5,
+                Some("[\"rust\",\"patterns\"]"),
+            );
+            insert_memory_v2(conn, "m2", None, "other-mem", "general", 0.5, Some("[\"python\"]"));
+        });
+        let pool = open_pool(&db);
+        let filters = MemoryFilters {
+            tags: Some(vec!["rust".to_string()]),
+            ..Default::default()
+        };
+        let results = query_memories(&pool, &filters).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, "m1");
+    }
+
+    #[test]
+    fn query_memories_v1_normalizes_importance() {
+        let db = create_v1_db();
+        with_write_conn(&db, |conn| {
+            // V1 stores importance as integer (0-10)
+            insert_memory_v1(conn, "m1", None, "mem", Some(7));
+        });
+        let pool = open_pool(&db);
+        let results = query_memories(&pool, &MemoryFilters::default()).unwrap();
+        assert_eq!(results.len(), 1);
+        let m = &results[0];
+        // 7 / 10.0 = 0.7
+        assert!((m.importance - 0.7).abs() < f64::EPSILON, "importance: {}", m.importance);
+        assert_eq!(m.memory_type, "general");
+        assert!(!m.is_legacy); // importance is Some(7), not legacy
+    }
+
+    #[test]
+    fn query_memories_v1_null_importance_is_legacy() {
+        let db = create_v1_db();
+        with_write_conn(&db, |conn| {
+            insert_memory_v1(conn, "m1", None, "legacy-mem", None);
+        });
+        let pool = open_pool(&db);
+        let results = query_memories(&pool, &MemoryFilters::default()).unwrap();
+        assert_eq!(results.len(), 1);
+        let m = &results[0];
+        assert!(m.is_legacy, "Should be marked as legacy");
+        // normalize_memory_importance(None) = 0.5
+        assert!((m.importance - 0.5).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn query_memories_v1_min_importance_filter_scales() {
+        let db = create_v1_db();
+        with_write_conn(&db, |conn| {
+            // V1: importance stored as integer 0-10
+            insert_memory_v1(conn, "m1", None, "low", Some(3)); // 0.3 effective
+            insert_memory_v1(conn, "m2", None, "high", Some(8)); // 0.8 effective
+        });
+        let pool = open_pool(&db);
+        // min_importance = 0.5 => filter: importance >= 5 (in integer terms)
+        let filters = MemoryFilters {
+            min_importance: Some(0.5),
+            ..Default::default()
+        };
+        let results = query_memories(&pool, &filters).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, "m2");
+    }
+
+    // =========================================================
+    // QUERY_MEMORY_ASSOCIATIONS TESTS
+    // =========================================================
+
+    #[test]
+    fn query_memory_associations_v1_db_skipped() {
+        let db = create_v1_db();
+        with_write_conn(&db, |conn| {
+            insert_memory_v1(conn, "m1", None, "mem1", Some(5));
+            insert_memory_v1(conn, "m2", None, "mem2", Some(5));
+        });
+        let pool = open_pool(&db);
+        // V1 DB has no memory_associations table — should return empty without error
+        let results = query_memory_associations(&pool, &MemoryAssociationFilters::default()).unwrap();
+        assert!(results.is_empty());
+    }
+
+    #[test]
+    fn query_memory_associations_v2_empty() {
+        let db = create_v2_db();
+        let pool = open_pool(&db);
+        let results = query_memory_associations(&pool, &MemoryAssociationFilters::default()).unwrap();
+        assert!(results.is_empty());
+    }
+
+    #[test]
+    fn query_memory_associations_returns_all() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_memory_v2(conn, "m1", None, "mem1", "general", 0.5, None);
+            insert_memory_v2(conn, "m2", None, "mem2", "general", 0.5, None);
+            insert_memory_v2(conn, "m3", None, "mem3", "general", 0.5, None);
+            insert_memory_association(conn, "a1", "m1", "m2", "related_to");
+            insert_memory_association(conn, "a2", "m2", "m3", "updates");
+        });
+        let pool = open_pool(&db);
+        let results = query_memory_associations(&pool, &MemoryAssociationFilters::default()).unwrap();
+        assert_eq!(results.len(), 2);
+    }
+
+    #[test]
+    fn query_memory_associations_meta_id_format() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_memory_v2(conn, "m1", None, "mem1", "general", 0.5, None);
+            insert_memory_v2(conn, "m2", None, "mem2", "general", 0.5, None);
+            insert_memory_association(conn, "assoc-uuid", "m1", "m2", "related_to");
+        });
+        let pool = open_pool(&db);
+        let results = query_memory_associations(&pool, &MemoryAssociationFilters::default()).unwrap();
+        assert_eq!(results.len(), 1);
+        let a = &results[0];
+        assert!(a.meta_id.ends_with(":assoc-uuid"), "meta_id: {}", a.meta_id);
+        // source_memory_id and target_memory_id should be composite
+        assert!(a.source_memory_id.ends_with(":m1"), "source_memory_id: {}", a.source_memory_id);
+        assert!(a.target_memory_id.ends_with(":m2"), "target_memory_id: {}", a.target_memory_id);
+    }
+
+    #[test]
+    fn query_memory_associations_filter_by_memory_id_matches_source() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_memory_v2(conn, "m1", None, "mem1", "general", 0.5, None);
+            insert_memory_v2(conn, "m2", None, "mem2", "general", 0.5, None);
+            insert_memory_v2(conn, "m3", None, "mem3", "general", 0.5, None);
+            insert_memory_association(conn, "a1", "m1", "m2", "related_to"); // m1 as source
+            insert_memory_association(conn, "a2", "m2", "m3", "updates"); // m1 not involved
+        });
+        let pool = open_pool(&db);
+        let alias = pool.get_active_databases()[0].alias.clone();
+        let composite_mid = make_composite_id(&alias, "m1");
+        let filters = MemoryAssociationFilters {
+            memory_id: Some(composite_mid),
+            ..Default::default()
+        };
+        let results = query_memory_associations(&pool, &filters).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, "a1");
+    }
+
+    #[test]
+    fn query_memory_associations_filter_by_memory_id_matches_target() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_memory_v2(conn, "m1", None, "mem1", "general", 0.5, None);
+            insert_memory_v2(conn, "m2", None, "mem2", "general", 0.5, None);
+            insert_memory_v2(conn, "m3", None, "mem3", "general", 0.5, None);
+            insert_memory_association(conn, "a1", "m1", "m2", "related_to"); // m2 as target
+            insert_memory_association(conn, "a2", "m3", "m2", "updates"); // m2 as target
+        });
+        let pool = open_pool(&db);
+        let alias = pool.get_active_databases()[0].alias.clone();
+        // Filter by m2 — should match both a1 (target) and a2 (target)
+        let composite_mid = make_composite_id(&alias, "m2");
+        let filters = MemoryAssociationFilters {
+            memory_id: Some(composite_mid),
+            ..Default::default()
+        };
+        let results = query_memory_associations(&pool, &filters).unwrap();
+        assert_eq!(results.len(), 2);
+    }
+
+    #[test]
+    fn query_memory_associations_filter_by_relation() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_memory_v2(conn, "m1", None, "mem1", "general", 0.5, None);
+            insert_memory_v2(conn, "m2", None, "mem2", "general", 0.5, None);
+            insert_memory_v2(conn, "m3", None, "mem3", "general", 0.5, None);
+            insert_memory_association(conn, "a1", "m1", "m2", "updates");
+            insert_memory_association(conn, "a2", "m2", "m3", "related_to");
+        });
+        let pool = open_pool(&db);
+        let filters = MemoryAssociationFilters {
+            relation: Some(MemoryRelation::Updates),
+            ..Default::default()
+        };
+        let results = query_memory_associations(&pool, &filters).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, "a1");
+    }
+
+    // =========================================================
+    // QUERY_HANDOFFS TESTS
+    // =========================================================
+
+    #[test]
+    fn query_handoffs_empty_returns_empty() {
+        let db = create_v2_db();
+        let pool = open_pool(&db);
+        let results = query_handoffs(&pool, &HandoffFilters::default()).unwrap();
+        assert!(results.is_empty());
+    }
+
+    #[test]
+    fn query_handoffs_returns_all() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_session(conn, "s1", "p1", "completed");
+            insert_handoff(conn, "h1", "p1", "s1");
+            insert_handoff(conn, "h2", "p1", "s1");
+        });
+        let pool = open_pool(&db);
+        let results = query_handoffs(&pool, &HandoffFilters::default()).unwrap();
+        assert_eq!(results.len(), 2);
+    }
+
+    #[test]
+    fn query_handoffs_meta_id_format() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_session(conn, "s1", "p1", "completed");
+            insert_handoff(conn, "hoff-uuid", "p1", "s1");
+        });
+        let pool = open_pool(&db);
+        let results = query_handoffs(&pool, &HandoffFilters::default()).unwrap();
+        assert_eq!(results.len(), 1);
+        let h = &results[0];
+        assert!(h.meta_id.ends_with(":hoff-uuid"), "meta_id: {}", h.meta_id);
+        assert!(h.agg_project_id.ends_with(":p1"), "agg_project_id: {}", h.agg_project_id);
+        assert!(h.agg_session_id.ends_with(":s1"), "agg_session_id: {}", h.agg_session_id);
+    }
+
+    #[test]
+    fn query_handoffs_filter_by_session_id() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_session(conn, "s1", "p1", "completed");
+            insert_session(conn, "s2", "p1", "completed");
+            insert_handoff(conn, "h1", "p1", "s1");
+            insert_handoff(conn, "h2", "p1", "s2");
+        });
+        let pool = open_pool(&db);
+        let alias = pool.get_active_databases()[0].alias.clone();
+        let composite_sid = make_composite_id(&alias, "s1");
+        let filters = HandoffFilters {
+            session_id: Some(composite_sid),
+            ..Default::default()
+        };
+        let results = query_handoffs(&pool, &filters).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, "h1");
+    }
+
+    #[test]
+    fn query_handoffs_filter_by_project_id() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "proj-a", "Project A", "rust");
+            insert_project(conn, "proj-b", "Project B", "rust");
+            insert_session(conn, "s1", "proj-a", "completed");
+            insert_session(conn, "s2", "proj-b", "completed");
+            insert_handoff(conn, "h1", "proj-a", "s1");
+            insert_handoff(conn, "h2", "proj-b", "s2");
+        });
+        let pool = open_pool(&db);
+        let alias = pool.get_active_databases()[0].alias.clone();
+        let composite_pid = make_composite_id(&alias, "proj-a");
+        let filters = HandoffFilters {
+            project_id: Some(composite_pid),
+            ..Default::default()
+        };
+        let results = query_handoffs(&pool, &filters).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, "h1");
+    }
+
+    // =========================================================
+    // QUERY_COMMITS TESTS
+    // =========================================================
+
+    #[test]
+    fn query_commits_empty_returns_empty() {
+        let db = create_v2_db();
+        let pool = open_pool(&db);
+        let results = query_commits(&pool, &CommitFilters::default()).unwrap();
+        assert!(results.is_empty());
+    }
+
+    #[test]
+    fn query_commits_returns_all() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_feature(conn, "f1", "p1", "pending");
+            insert_session(conn, "s1", "p1", "active");
+            insert_commit(conn, "c1", "f1", "s1", "abc123");
+            insert_commit(conn, "c2", "f1", "s1", "def456");
+        });
+        let pool = open_pool(&db);
+        let results = query_commits(&pool, &CommitFilters::default()).unwrap();
+        assert_eq!(results.len(), 2);
+    }
+
+    #[test]
+    fn query_commits_meta_id_format() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_feature(conn, "f1", "p1", "pending");
+            insert_session(conn, "s1", "p1", "active");
+            insert_commit(conn, "commit-uuid", "f1", "s1", "abc123");
+        });
+        let pool = open_pool(&db);
+        let results = query_commits(&pool, &CommitFilters::default()).unwrap();
+        assert_eq!(results.len(), 1);
+        let c = &results[0];
+        assert!(c.meta_id.ends_with(":commit-uuid"), "meta_id: {}", c.meta_id);
+        assert!(c.agg_feature_id.ends_with(":f1"), "agg_feature_id: {}", c.agg_feature_id);
+        assert!(c.agg_session_id.ends_with(":s1"), "agg_session_id: {}", c.agg_session_id);
+    }
+
+    #[test]
+    fn query_commits_filter_by_project_id_uses_subquery() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "proj-a", "Project A", "rust");
+            insert_project(conn, "proj-b", "Project B", "rust");
+            insert_feature(conn, "f1", "proj-a", "pending");
+            insert_feature(conn, "f2", "proj-b", "pending");
+            insert_session(conn, "s1", "proj-a", "active");
+            insert_session(conn, "s2", "proj-b", "active");
+            insert_commit(conn, "c1", "f1", "s1", "aaa");
+            insert_commit(conn, "c2", "f2", "s2", "bbb");
+        });
+        let pool = open_pool(&db);
+        let alias = pool.get_active_databases()[0].alias.clone();
+        let composite_pid = make_composite_id(&alias, "proj-a");
+        let filters = CommitFilters {
+            project_id: Some(composite_pid),
+            ..Default::default()
+        };
+        let results = query_commits(&pool, &filters).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, "c1");
+    }
+
+    #[test]
+    fn query_commits_filter_by_feature_id() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_feature(conn, "f1", "p1", "pending");
+            insert_feature(conn, "f2", "p1", "pending");
+            insert_session(conn, "s1", "p1", "active");
+            insert_commit(conn, "c1", "f1", "s1", "aaa");
+            insert_commit(conn, "c2", "f2", "s1", "bbb");
+        });
+        let pool = open_pool(&db);
+        let alias = pool.get_active_databases()[0].alias.clone();
+        let composite_fid = make_composite_id(&alias, "f1");
+        let filters = CommitFilters {
+            feature_id: Some(composite_fid),
+            ..Default::default()
+        };
+        let results = query_commits(&pool, &filters).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, "c1");
+    }
+
+    // =========================================================
+    // QUERY_FEATURE_ERRORS TESTS
+    // =========================================================
+
+    #[test]
+    fn query_feature_errors_empty_returns_empty() {
+        let db = create_v2_db();
+        let pool = open_pool(&db);
+        let results = query_feature_errors(&pool, &FeatureErrorFilters::default()).unwrap();
+        assert!(results.is_empty());
+    }
+
+    #[test]
+    fn query_feature_errors_returns_all() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_feature(conn, "f1", "p1", "failed");
+            insert_session(conn, "s1", "p1", "active");
+            insert_feature_error(conn, "e1", "f1", "s1", "build_error");
+            insert_feature_error(conn, "e2", "f1", "s1", "test_failure");
+        });
+        let pool = open_pool(&db);
+        let results = query_feature_errors(&pool, &FeatureErrorFilters::default()).unwrap();
+        assert_eq!(results.len(), 2);
+    }
+
+    #[test]
+    fn query_feature_errors_meta_id_format() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_feature(conn, "f1", "p1", "failed");
+            insert_session(conn, "s1", "p1", "active");
+            insert_feature_error(conn, "err-uuid", "f1", "s1", "other");
+        });
+        let pool = open_pool(&db);
+        let results = query_feature_errors(&pool, &FeatureErrorFilters::default()).unwrap();
+        assert_eq!(results.len(), 1);
+        let e = &results[0];
+        assert!(e.meta_id.ends_with(":err-uuid"), "meta_id: {}", e.meta_id);
+        assert!(e.agg_feature_id.ends_with(":f1"), "agg_feature_id: {}", e.agg_feature_id);
+        assert!(e.agg_session_id.ends_with(":s1"), "agg_session_id: {}", e.agg_session_id);
+    }
+
+    #[test]
+    fn query_feature_errors_filter_by_error_type() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_feature(conn, "f1", "p1", "failed");
+            insert_session(conn, "s1", "p1", "active");
+            insert_feature_error(conn, "e1", "f1", "s1", "build_error");
+            insert_feature_error(conn, "e2", "f1", "s1", "test_failure");
+        });
+        let pool = open_pool(&db);
+        let filters = FeatureErrorFilters {
+            error_type: Some(ErrorType::BuildError),
+            ..Default::default()
+        };
+        let results = query_feature_errors(&pool, &filters).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, "e1");
+        assert!(matches!(results[0].error_type, ErrorType::BuildError));
+    }
+
+    #[test]
+    fn query_feature_errors_filter_by_project_id_uses_subquery() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "proj-a", "Project A", "rust");
+            insert_project(conn, "proj-b", "Project B", "rust");
+            insert_feature(conn, "f1", "proj-a", "failed");
+            insert_feature(conn, "f2", "proj-b", "failed");
+            insert_session(conn, "s1", "proj-a", "active");
+            insert_session(conn, "s2", "proj-b", "active");
+            insert_feature_error(conn, "e1", "f1", "s1", "other");
+            insert_feature_error(conn, "e2", "f2", "s2", "other");
+        });
+        let pool = open_pool(&db);
+        let alias = pool.get_active_databases()[0].alias.clone();
+        let composite_pid = make_composite_id(&alias, "proj-a");
+        let filters = FeatureErrorFilters {
+            project_id: Some(composite_pid),
+            ..Default::default()
+        };
+        let results = query_feature_errors(&pool, &filters).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, "e1");
+    }
+
+    // =========================================================
+    // QUERY_QUALITY_REFLECTIONS TESTS
+    // =========================================================
+
+    #[test]
+    fn query_quality_reflections_empty_returns_empty() {
+        let db = create_v2_db();
+        let pool = open_pool(&db);
+        let results = query_quality_reflections(&pool, &QualityFilters::default()).unwrap();
+        assert!(results.is_empty());
+    }
+
+    #[test]
+    fn query_quality_reflections_excludes_resolved_by_default() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_quality_reflection(conn, "qr1", "p1", "feature_complete", 0); // unresolved
+            insert_quality_reflection(conn, "qr2", "p1", "session_complete", 1); // resolved
+        });
+        let pool = open_pool(&db);
+        let results = query_quality_reflections(&pool, &QualityFilters::default()).unwrap();
+        // By default, resolved ones are excluded
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, "qr1");
+        assert_eq!(results[0].resolved, 0);
+    }
+
+    #[test]
+    fn query_quality_reflections_include_resolved_returns_all() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_quality_reflection(conn, "qr1", "p1", "feature_complete", 0);
+            insert_quality_reflection(conn, "qr2", "p1", "session_complete", 1);
+        });
+        let pool = open_pool(&db);
+        let filters = QualityFilters {
+            include_resolved: Some(true),
+            ..Default::default()
+        };
+        let results = query_quality_reflections(&pool, &filters).unwrap();
+        assert_eq!(results.len(), 2);
+    }
+
+    #[test]
+    fn query_quality_reflections_meta_id_format() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "proj-1", "Project", "rust");
+            insert_quality_reflection(conn, "qr-uuid", "proj-1", "feature_complete", 0);
+        });
+        let pool = open_pool(&db);
+        let results = query_quality_reflections(&pool, &QualityFilters::default()).unwrap();
+        assert_eq!(results.len(), 1);
+        let qr = &results[0];
+        assert!(qr.meta_id.ends_with(":qr-uuid"), "meta_id: {}", qr.meta_id);
+        assert!(qr.agg_project_id.ends_with(":proj-1"), "agg_project_id: {}", qr.agg_project_id);
+    }
+
+    #[test]
+    fn query_quality_reflections_filter_by_reflection_type() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_quality_reflection(conn, "qr1", "p1", "feature_complete", 0);
+            insert_quality_reflection(conn, "qr2", "p1", "handoff", 0);
+        });
+        let pool = open_pool(&db);
+        let filters = QualityFilters {
+            reflection_type: Some(ReflectionType::Handoff),
+            ..Default::default()
+        };
+        let results = query_quality_reflections(&pool, &filters).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, "qr2");
+        assert!(matches!(results[0].reflection_type, ReflectionType::Handoff));
+    }
+
+    #[test]
+    fn query_quality_reflections_filter_by_project_id() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "proj-a", "Project A", "rust");
+            insert_project(conn, "proj-b", "Project B", "rust");
+            insert_quality_reflection(conn, "qr1", "proj-a", "feature_complete", 0);
+            insert_quality_reflection(conn, "qr2", "proj-b", "feature_complete", 0);
+        });
+        let pool = open_pool(&db);
+        let alias = pool.get_active_databases()[0].alias.clone();
+        let composite_pid = make_composite_id(&alias, "proj-a");
+        let filters = QualityFilters {
+            project_id: Some(composite_pid),
+            ..Default::default()
+        };
+        let results = query_quality_reflections(&pool, &filters).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, "qr1");
+    }
+
+    // =========================================================
+    // MULTI-DATABASE TESTS
+    // =========================================================
+
+    #[test]
+    fn query_projects_across_multiple_dbs() {
+        let db1 = create_v2_db();
+        let db2 = create_v2_db();
+        with_write_conn(&db1, |conn| {
+            insert_project(conn, "p1", "DB1 Project", "rust");
+        });
+        with_write_conn(&db2, |conn| {
+            // Use a different project ID to distinguish the two DBs
+            insert_project(conn, "p2", "DB2 Project", "node");
+        });
+        let pool = ConnectionPool::new();
+        pool.open_database(db1.path()).unwrap();
+        pool.open_database(db2.path()).unwrap();
+
+        let results = query_projects(&pool, &ProjectFilters::default()).unwrap();
+        // Both DBs should be queried and return their respective projects
+        assert_eq!(results.len(), 2);
+        // Verify both projects are present (find by id, order-independent)
+        let ids: Vec<&str> = results.iter().map(|p| p.id.as_str()).collect();
+        assert!(ids.contains(&"p1"), "Expected p1 in results: {:?}", ids);
+        assert!(ids.contains(&"p2"), "Expected p2 in results: {:?}", ids);
+    }
+
+    #[test]
+    fn query_memories_v1_and_v2_mixed_pool() {
+        let v1_db = create_v1_db();
+        let v2_db = create_v2_db();
+        with_write_conn(&v1_db, |conn| {
+            insert_memory_v1(conn, "m1", None, "v1-mem", Some(5));
+        });
+        with_write_conn(&v2_db, |conn| {
+            insert_memory_v2(conn, "m2", None, "v2-mem", "pattern", 0.8, None);
+        });
+        let pool = ConnectionPool::new();
+        pool.open_database(v1_db.path()).unwrap();
+        pool.open_database(v2_db.path()).unwrap();
+
+        let results = query_memories(&pool, &MemoryFilters::default()).unwrap();
+        assert_eq!(results.len(), 2);
+
+        // Find the v2 memory and check is_legacy=false
+        let v2_mem = results.iter().find(|m| m.id == "m2").expect("v2 memory not found");
+        assert!(!v2_mem.is_legacy);
+        assert_eq!(v2_mem.memory_type, "pattern");
+
+        // Find the v1 memory and verify normalized importance
+        let v1_mem = results.iter().find(|m| m.id == "m1").expect("v1 memory not found");
+        assert!((v1_mem.importance - 0.5).abs() < f64::EPSILON); // 5/10 = 0.5
+    }
 }

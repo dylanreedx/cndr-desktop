@@ -18,4 +18,5 @@ pub use queries::{
     query_projects,
     query_quality_reflections,
     query_sessions,
+    query_stats,
 };
