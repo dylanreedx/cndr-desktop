@@ -1,2 +1,19 @@
+# Conductor tooling
 .claude
 .conductor
+
+# Rust
+target/
+
+# Node
+node_modules/
+
+# Turbo
+.turbo/
+
+# Build outputs
+dist/
+
+# Environment
+.env
+.env.local
