@@ -9,6 +9,7 @@ pub use schema::SchemaVersion;
 pub use connection::{ConnectionPool, DbConnection, run_with_write_connection, derive_alias};
 pub use discovery::{DiscoveredDb, scan_for_databases};
 pub use queries::{
+    query_activity_feed,
     query_commits,
     query_feature_errors,
     query_features,

@@ -628,6 +628,92 @@ pub const ENTITY_KIND_FEATURE: &str = "feature";
 pub const ENTITY_KIND_MEMORY: &str = "memory";
 pub const ENTITY_KIND_SESSION: &str = "session";
 pub const ENTITY_KIND_ERROR: &str = "error";
+pub const ENTITY_KIND_HANDOFF: &str = "handoff";
+pub const ENTITY_KIND_QUALITY_REFLECTION: &str = "quality_reflection";
+
+// ===================
+// ACTIVITY FEED
+// ===================
+
+/// A single item in the activity feed.  The `_kind` tag discriminates the variant.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "_kind", rename_all = "snake_case")]
+pub enum ActivityItem {
+    Commit(AggregatedCommit),
+    Handoff(AggregatedHandoff),
+    FeatureError(AggregatedFeatureError),
+    QualityReflection(AggregatedQualityReflection),
+    Session(AggregatedSession),
+    Feature(AggregatedFeature),
+}
+
+impl ActivityItem {
+    /// The timestamp used for feed ordering (seconds since epoch).
+    pub fn activity_timestamp(&self) -> i64 {
+        match self {
+            ActivityItem::Commit(c) => c.created_at,
+            ActivityItem::Handoff(h) => h.created_at,
+            ActivityItem::FeatureError(e) => e.created_at,
+            ActivityItem::QualityReflection(q) => q.created_at,
+            // Session: started_at is guaranteed non-null for feed items
+            ActivityItem::Session(s) => s.started_at.unwrap_or(0),
+            // Feature: updated_at is guaranteed non-null for feed items
+            ActivityItem::Feature(f) => f.updated_at.unwrap_or(0),
+        }
+    }
+
+    /// The stable `_id` (meta_id composite key) of the underlying entity.
+    pub fn activity_meta_id(&self) -> &str {
+        match self {
+            ActivityItem::Commit(c) => &c.meta_id,
+            ActivityItem::Handoff(h) => &h.meta_id,
+            ActivityItem::FeatureError(e) => &e.meta_id,
+            ActivityItem::QualityReflection(q) => &q.meta_id,
+            ActivityItem::Session(s) => &s.meta_id,
+            ActivityItem::Feature(f) => &f.meta_id,
+        }
+    }
+}
+
+/// Filters for the activity feed query.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivityFeedFilters {
+    pub source_alias: Option<String>,
+    pub project_id: Option<String>,
+    /// Restrict to specific entity kinds (commit, handoff, feature_error,
+    /// quality_reflection, session, feature).  `None` means all kinds.
+    pub entity_kinds: Option<Vec<String>>,
+    /// Maximum number of items to return (default 20, max 1000).
+    pub limit: Option<i64>,
+    /// Opaque cursor returned by a previous page to fetch the next page.
+    pub cursor: Option<String>,
+}
+
+/// A page of activity feed items with pagination metadata.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivityFeedPage {
+    pub items: Vec<ActivityItem>,
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
+}
+
+// ---- Cursor helpers ----
+
+/// Encode an activity cursor as "timestamp:meta_id".
+/// The cursor is an opaque string — callers must not parse it directly.
+pub fn encode_activity_cursor(timestamp: i64, meta_id: &str) -> String {
+    format!("{timestamp}:{meta_id}")
+}
+
+/// Decode an activity cursor produced by [`encode_activity_cursor`].
+/// Returns `None` if the string is malformed.
+pub fn decode_activity_cursor(cursor: &str) -> Option<(i64, String)> {
+    let (ts_str, meta_id) = cursor.split_once(':')?;
+    let ts: i64 = ts_str.parse().ok()?;
+    Some((ts, meta_id.to_string()))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

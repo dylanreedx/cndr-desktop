@@ -5,15 +5,16 @@ use rusqlite::types::ToSql;
 use std::collections::HashMap;
 
 use conductor_core::{
-    AggregatedCommit, AggregatedFeature, AggregatedFeatureError, AggregatedHandoff,
-    AggregatedMemory, AggregatedMemoryAssociation, AggregatedProject, AggregatedQualityReflection,
-    AggregatedSession, CommitFilters, DashboardStats, ErrorType, FeatureErrorFilters,
-    FeatureFilters, FeatureStatus, GlobalSearchFilters, GlobalSearchResult, HandoffFilters,
-    MemoryAssociationFilters, MemoryFilters, MemoryRelation, MemorySearchFilters,
-    MemorySearchResult, ProjectFilters, QualityFilters, ReflectionType, SessionFilters,
-    SessionStatus, ENTITY_KIND_ERROR, ENTITY_KIND_FEATURE, ENTITY_KIND_MEMORY,
-    ENTITY_KIND_PROJECT, ENTITY_KIND_SESSION,
-    get_effective_session_status, make_composite_id, parse_composite_id,
+    ActivityFeedFilters, ActivityFeedPage, ActivityItem, AggregatedCommit, AggregatedFeature,
+    AggregatedFeatureError, AggregatedHandoff, AggregatedMemory, AggregatedMemoryAssociation,
+    AggregatedProject, AggregatedQualityReflection, AggregatedSession, CommitFilters,
+    DashboardStats, ErrorType, FeatureErrorFilters, FeatureFilters, FeatureStatus,
+    GlobalSearchFilters, GlobalSearchResult, HandoffFilters, MemoryAssociationFilters,
+    MemoryFilters, MemoryRelation, MemorySearchFilters, MemorySearchResult, ProjectFilters,
+    QualityFilters, ReflectionType, SessionFilters, SessionStatus, ENTITY_KIND_ERROR,
+    ENTITY_KIND_FEATURE, ENTITY_KIND_MEMORY, ENTITY_KIND_PROJECT, ENTITY_KIND_SESSION,
+    decode_activity_cursor, encode_activity_cursor, get_effective_session_status, make_composite_id,
+    parse_composite_id,
 };
 
 use crate::connection::ConnectionPool;
@@ -2204,6 +2205,733 @@ pub fn search_global(
     results.sort_by(|a, b| b.rank.partial_cmp(&a.rank).unwrap_or(std::cmp::Ordering::Equal));
 
     Ok(results)
+}
+
+// ============================================================
+// 12. ACTIVITY FEED (cursor-based, multi-entity merge sort)
+// ============================================================
+
+const ACTIVITY_FEED_DEFAULT_LIMIT: i64 = 20;
+const ACTIVITY_FEED_MAX_LIMIT: i64 = 1000;
+
+/// Collect commits for the activity feed from a single database.
+/// Returns up to `fetch_limit` rows, applying cursor WHERE when provided.
+fn collect_commits_for_feed(
+    db: &crate::connection::DbConnection,
+    alias: &str,
+    cursor_ts: Option<i64>,
+    cursor_meta_id: Option<&str>,
+    fetch_limit: i64,
+    local_project_id: Option<&str>,
+) -> DbResult<Vec<ActivityItem>> {
+    // V1 DBs don't have commits table — return empty
+    if db.schema_version != SchemaVersion::V2 {
+        return Ok(Vec::new());
+    }
+
+    let mut conditions: Vec<String> = Vec::new();
+    let mut params: Vec<Box<dyn ToSql>> = Vec::new();
+
+    if let Some(pid) = local_project_id {
+        conditions.push(
+            "feature_id IN (SELECT id FROM features WHERE project_id = ?)".to_string(),
+        );
+        params.push(Box::new(pid.to_string()));
+    }
+
+    if let (Some(ts), Some(mid)) = (cursor_ts, cursor_meta_id) {
+        // Keyset: (created_at < ts) OR (created_at = ts AND id > local_id_part)
+        // We store meta_id as alias:id, extract local id from cursor meta_id
+        let local_cursor_id = mid.split_once(':').map(|(_, id)| id).unwrap_or(mid);
+        conditions.push(
+            "(created_at < ? OR (created_at = ? AND id > ?))".to_string(),
+        );
+        params.push(Box::new(ts));
+        params.push(Box::new(ts));
+        params.push(Box::new(local_cursor_id.to_string()));
+    }
+
+    let where_clause = build_where(&conditions);
+    let sql = format!(
+        "SELECT id, feature_id, session_id, commit_hash, message, files_changed, created_at \
+         FROM commits{where_clause} \
+         ORDER BY created_at DESC, id ASC \
+         LIMIT {fetch_limit}"
+    );
+
+    let mut results = Vec::new();
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(
+            rusqlite::params_from_iter(params.iter().map(|p| p.as_ref())),
+            |row| {
+                let id: String = row.get(0)?;
+                let feature_id: String = row.get(1)?;
+                let session_id: String = row.get(2)?;
+                let commit_hash: String = row.get(3)?;
+                let message: Option<String> = row.get(4)?;
+                let files_changed: Option<String> = row.get(5)?;
+                let created_at: i64 = row.get(6)?;
+                Ok((id, feature_id, session_id, commit_hash, message, files_changed, created_at))
+            },
+        )?;
+        for row in rows {
+            let (id, feature_id, session_id, commit_hash, message, files_changed, created_at) =
+                row?;
+            let meta_id = make_composite_id(alias, &id);
+            let agg_feature_id = make_composite_id(alias, &feature_id);
+            let agg_session_id = make_composite_id(alias, &session_id);
+            results.push(ActivityItem::Commit(AggregatedCommit {
+                id,
+                feature_id,
+                session_id,
+                commit_hash,
+                message,
+                files_changed,
+                created_at,
+                meta_id,
+                source_db: db.path.clone(),
+                source_alias: alias.to_string(),
+                agg_feature_id,
+                agg_session_id,
+            }));
+        }
+        Ok(())
+    })?;
+    Ok(results)
+}
+
+/// Collect handoffs for the activity feed from a single database.
+fn collect_handoffs_for_feed(
+    db: &crate::connection::DbConnection,
+    alias: &str,
+    cursor_ts: Option<i64>,
+    cursor_meta_id: Option<&str>,
+    fetch_limit: i64,
+    local_project_id: Option<&str>,
+) -> DbResult<Vec<ActivityItem>> {
+    // V1 DBs don't have the handoffs table in the same schema — skip on error
+    let mut conditions: Vec<String> = Vec::new();
+    let mut params: Vec<Box<dyn ToSql>> = Vec::new();
+
+    if let Some(pid) = local_project_id {
+        conditions.push("project_id = ?".to_string());
+        params.push(Box::new(pid.to_string()));
+    }
+
+    if let (Some(ts), Some(mid)) = (cursor_ts, cursor_meta_id) {
+        let local_cursor_id = mid.split_once(':').map(|(_, id)| id).unwrap_or(mid);
+        conditions.push(
+            "(created_at < ? OR (created_at = ? AND id > ?))".to_string(),
+        );
+        params.push(Box::new(ts));
+        params.push(Box::new(ts));
+        params.push(Box::new(local_cursor_id.to_string()));
+    }
+
+    let where_clause = build_where(&conditions);
+    let sql = format!(
+        "SELECT id, project_id, session_id, current_task, next_steps, blockers, \
+         files_modified, git_commit, created_at \
+         FROM handoffs{where_clause} \
+         ORDER BY created_at DESC, id ASC \
+         LIMIT {fetch_limit}"
+    );
+
+    let mut results = Vec::new();
+    let outcome = db.with_conn(|conn| {
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(
+            rusqlite::params_from_iter(params.iter().map(|p| p.as_ref())),
+            |row| {
+                let id: String = row.get(0)?;
+                let project_id: String = row.get(1)?;
+                let session_id: String = row.get(2)?;
+                let current_task: Option<String> = row.get(3)?;
+                let next_steps: Option<String> = row.get(4)?;
+                let blockers: Option<String> = row.get(5)?;
+                let files_modified: Option<String> = row.get(6)?;
+                let git_commit: Option<String> = row.get(7)?;
+                let created_at: i64 = row.get(8)?;
+                Ok((
+                    id, project_id, session_id, current_task, next_steps, blockers,
+                    files_modified, git_commit, created_at,
+                ))
+            },
+        )?;
+        for row in rows {
+            let (
+                id, project_id, session_id, current_task, next_steps, blockers,
+                files_modified, git_commit, created_at,
+            ) = row?;
+            let meta_id = make_composite_id(alias, &id);
+            let agg_project_id = make_composite_id(alias, &project_id);
+            let agg_session_id = make_composite_id(alias, &session_id);
+            results.push(ActivityItem::Handoff(AggregatedHandoff {
+                id,
+                project_id,
+                session_id,
+                current_task,
+                next_steps,
+                blockers,
+                files_modified,
+                git_commit,
+                created_at,
+                meta_id,
+                source_db: db.path.clone(),
+                source_alias: alias.to_string(),
+                agg_project_id,
+                agg_session_id,
+            }));
+        }
+        Ok(())
+    });
+    // Silently ignore errors (e.g. V1 DBs without handoffs table)
+    let _ = outcome;
+    Ok(results)
+}
+
+/// Collect feature errors for the activity feed from a single database.
+fn collect_feature_errors_for_feed(
+    db: &crate::connection::DbConnection,
+    alias: &str,
+    cursor_ts: Option<i64>,
+    cursor_meta_id: Option<&str>,
+    fetch_limit: i64,
+    local_project_id: Option<&str>,
+) -> DbResult<Vec<ActivityItem>> {
+    if db.schema_version != SchemaVersion::V2 {
+        return Ok(Vec::new());
+    }
+
+    let mut conditions: Vec<String> = Vec::new();
+    let mut params: Vec<Box<dyn ToSql>> = Vec::new();
+
+    if let Some(pid) = local_project_id {
+        conditions.push(
+            "feature_id IN (SELECT id FROM features WHERE project_id = ?)".to_string(),
+        );
+        params.push(Box::new(pid.to_string()));
+    }
+
+    if let (Some(ts), Some(mid)) = (cursor_ts, cursor_meta_id) {
+        let local_cursor_id = mid.split_once(':').map(|(_, id)| id).unwrap_or(mid);
+        conditions.push(
+            "(created_at < ? OR (created_at = ? AND id > ?))".to_string(),
+        );
+        params.push(Box::new(ts));
+        params.push(Box::new(ts));
+        params.push(Box::new(local_cursor_id.to_string()));
+    }
+
+    let where_clause = build_where(&conditions);
+    let sql = format!(
+        "SELECT id, feature_id, session_id, error, error_type, stack_trace, attempt_number, \
+         created_at \
+         FROM feature_errors{where_clause} \
+         ORDER BY created_at DESC, id ASC \
+         LIMIT {fetch_limit}"
+    );
+
+    let mut results = Vec::new();
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(
+            rusqlite::params_from_iter(params.iter().map(|p| p.as_ref())),
+            |row| {
+                let id: String = row.get(0)?;
+                let feature_id: String = row.get(1)?;
+                let session_id: String = row.get(2)?;
+                let error: String = row.get(3)?;
+                let error_type_str: String = row.get(4)?;
+                let stack_trace: Option<String> = row.get(5)?;
+                let attempt_number: i64 = row.get(6)?;
+                let created_at: i64 = row.get(7)?;
+                Ok((
+                    id, feature_id, session_id, error, error_type_str, stack_trace,
+                    attempt_number, created_at,
+                ))
+            },
+        )?;
+        for row in rows {
+            let (
+                id, feature_id, session_id, error, error_type_str, stack_trace,
+                attempt_number, created_at,
+            ) = row?;
+            let meta_id = make_composite_id(alias, &id);
+            let agg_feature_id = make_composite_id(alias, &feature_id);
+            let agg_session_id = make_composite_id(alias, &session_id);
+            results.push(ActivityItem::FeatureError(AggregatedFeatureError {
+                id,
+                feature_id,
+                session_id,
+                error,
+                error_type: parse_error_type(&error_type_str),
+                stack_trace,
+                attempt_number,
+                created_at,
+                meta_id,
+                source_db: db.path.clone(),
+                source_alias: alias.to_string(),
+                agg_feature_id,
+                agg_session_id,
+            }));
+        }
+        Ok(())
+    })?;
+    Ok(results)
+}
+
+/// Collect quality reflections for the activity feed from a single database.
+fn collect_quality_reflections_for_feed(
+    db: &crate::connection::DbConnection,
+    alias: &str,
+    cursor_ts: Option<i64>,
+    cursor_meta_id: Option<&str>,
+    fetch_limit: i64,
+    local_project_id: Option<&str>,
+) -> DbResult<Vec<ActivityItem>> {
+    if db.schema_version != SchemaVersion::V2 {
+        return Ok(Vec::new());
+    }
+
+    let mut conditions: Vec<String> = Vec::new();
+    let mut params: Vec<Box<dyn ToSql>> = Vec::new();
+
+    if let Some(pid) = local_project_id {
+        conditions.push("project_id = ?".to_string());
+        params.push(Box::new(pid.to_string()));
+    }
+
+    if let (Some(ts), Some(mid)) = (cursor_ts, cursor_meta_id) {
+        let local_cursor_id = mid.split_once(':').map(|(_, id)| id).unwrap_or(mid);
+        conditions.push(
+            "(created_at < ? OR (created_at = ? AND id > ?))".to_string(),
+        );
+        params.push(Box::new(ts));
+        params.push(Box::new(ts));
+        params.push(Box::new(local_cursor_id.to_string()));
+    }
+
+    let where_clause = build_where(&conditions);
+    let sql = format!(
+        "SELECT id, project_id, feature_id, session_id, handoff_id, reflection_type, \
+         shortcuts_taken, tests_skipped, tests_removed, known_limitations, deferred_work, \
+         technical_debt, resolved, resolved_at, resolved_notes, created_at \
+         FROM quality_reflections{where_clause} \
+         ORDER BY created_at DESC, id ASC \
+         LIMIT {fetch_limit}"
+    );
+
+    let mut results = Vec::new();
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(
+            rusqlite::params_from_iter(params.iter().map(|p| p.as_ref())),
+            |row| {
+                let id: String = row.get(0)?;
+                let project_id: String = row.get(1)?;
+                let feature_id: Option<String> = row.get(2)?;
+                let session_id: Option<String> = row.get(3)?;
+                let handoff_id: Option<String> = row.get(4)?;
+                let reflection_type_str: String = row.get(5)?;
+                let shortcuts_taken: Option<String> = row.get(6)?;
+                let tests_skipped: Option<String> = row.get(7)?;
+                let tests_removed: Option<String> = row.get(8)?;
+                let known_limitations: Option<String> = row.get(9)?;
+                let deferred_work: Option<String> = row.get(10)?;
+                let technical_debt: Option<String> = row.get(11)?;
+                let resolved: i64 = row.get(12)?;
+                let resolved_at: Option<i64> = row.get(13)?;
+                let resolved_notes: Option<String> = row.get(14)?;
+                let created_at: i64 = row.get(15)?;
+                Ok((
+                    id, project_id, feature_id, session_id, handoff_id, reflection_type_str,
+                    shortcuts_taken, tests_skipped, tests_removed, known_limitations,
+                    deferred_work, technical_debt, resolved, resolved_at, resolved_notes,
+                    created_at,
+                ))
+            },
+        )?;
+        for row in rows {
+            let (
+                id, project_id, feature_id, session_id, handoff_id, reflection_type_str,
+                shortcuts_taken, tests_skipped, tests_removed, known_limitations,
+                deferred_work, technical_debt, resolved, resolved_at, resolved_notes,
+                created_at,
+            ) = row?;
+            let meta_id = make_composite_id(alias, &id);
+            let agg_project_id = make_composite_id(alias, &project_id);
+            let agg_feature_id =
+                feature_id.as_deref().map(|fid| make_composite_id(alias, fid));
+            let agg_session_id =
+                session_id.as_deref().map(|sid| make_composite_id(alias, sid));
+            results.push(ActivityItem::QualityReflection(AggregatedQualityReflection {
+                id,
+                project_id,
+                feature_id,
+                session_id,
+                handoff_id,
+                reflection_type: parse_reflection_type(&reflection_type_str),
+                shortcuts_taken,
+                tests_skipped,
+                tests_removed,
+                known_limitations,
+                deferred_work,
+                technical_debt,
+                resolved,
+                resolved_at,
+                resolved_notes,
+                created_at,
+                meta_id,
+                source_db: db.path.clone(),
+                source_alias: alias.to_string(),
+                agg_project_id,
+                agg_feature_id,
+                agg_session_id,
+            }));
+        }
+        Ok(())
+    })?;
+    Ok(results)
+}
+
+/// Collect sessions (where started_at IS NOT NULL) for the activity feed.
+fn collect_sessions_for_feed(
+    db: &crate::connection::DbConnection,
+    alias: &str,
+    cursor_ts: Option<i64>,
+    cursor_meta_id: Option<&str>,
+    fetch_limit: i64,
+    local_project_id: Option<&str>,
+) -> DbResult<Vec<ActivityItem>> {
+    let now = now_secs();
+    let mut conditions: Vec<String> = vec!["started_at IS NOT NULL".to_string()];
+    let mut params: Vec<Box<dyn ToSql>> = Vec::new();
+
+    if let Some(pid) = local_project_id {
+        conditions.push("project_id = ?".to_string());
+        params.push(Box::new(pid.to_string()));
+    }
+
+    if let (Some(ts), Some(mid)) = (cursor_ts, cursor_meta_id) {
+        let local_cursor_id = mid.split_once(':').map(|(_, id)| id).unwrap_or(mid);
+        conditions.push(
+            "(started_at < ? OR (started_at = ? AND id > ?))".to_string(),
+        );
+        params.push(Box::new(ts));
+        params.push(Box::new(ts));
+        params.push(Box::new(local_cursor_id.to_string()));
+    }
+
+    let where_clause = build_where(&conditions);
+    let sql = format!(
+        "SELECT id, project_id, session_number, status, is_initializer, started_at, \
+         completed_at, progress_notes \
+         FROM sessions{where_clause} \
+         ORDER BY started_at DESC, id ASC \
+         LIMIT {fetch_limit}"
+    );
+
+    let mut results = Vec::new();
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(
+            rusqlite::params_from_iter(params.iter().map(|p| p.as_ref())),
+            |row| {
+                let id: String = row.get(0)?;
+                let project_id: String = row.get(1)?;
+                let session_number: i64 = row.get(2)?;
+                let status_str: String = row.get(3)?;
+                let is_initializer: i64 = row.get(4)?;
+                let started_at: Option<i64> = row.get(5)?;
+                let completed_at: Option<i64> = row.get(6)?;
+                let progress_notes: Option<String> = row.get(7)?;
+                Ok((
+                    id, project_id, session_number, status_str, is_initializer, started_at,
+                    completed_at, progress_notes,
+                ))
+            },
+        )?;
+        for row in rows {
+            let (
+                id, project_id, session_number, status_str, is_initializer, started_at,
+                completed_at, progress_notes,
+            ) = row?;
+            let status = parse_session_status(&status_str);
+            let session_for_status = conductor_core::Session {
+                id: id.clone(),
+                project_id: project_id.clone(),
+                session_number,
+                status: status.clone(),
+                is_initializer,
+                started_at,
+                completed_at,
+                progress_notes: progress_notes.clone(),
+            };
+            let effective = get_effective_session_status(&session_for_status, now);
+            let display_status = if effective != status { Some(effective) } else { None };
+            let meta_id = make_composite_id(alias, &id);
+            let agg_project_id = make_composite_id(alias, &project_id);
+            results.push(ActivityItem::Session(AggregatedSession {
+                id,
+                project_id,
+                session_number,
+                status,
+                is_initializer,
+                started_at,
+                completed_at,
+                progress_notes,
+                meta_id,
+                source_db: db.path.clone(),
+                source_alias: alias.to_string(),
+                agg_project_id,
+                display_status,
+            }));
+        }
+        Ok(())
+    })?;
+    Ok(results)
+}
+
+/// Collect features (where updated_at IS NOT NULL) for the activity feed.
+fn collect_features_for_feed(
+    db: &crate::connection::DbConnection,
+    alias: &str,
+    cursor_ts: Option<i64>,
+    cursor_meta_id: Option<&str>,
+    fetch_limit: i64,
+    local_project_id: Option<&str>,
+) -> DbResult<Vec<ActivityItem>> {
+    let mut conditions: Vec<String> = vec!["updated_at IS NOT NULL".to_string()];
+    let mut params: Vec<Box<dyn ToSql>> = Vec::new();
+
+    if let Some(pid) = local_project_id {
+        conditions.push("project_id = ?".to_string());
+        params.push(Box::new(pid.to_string()));
+    }
+
+    if let (Some(ts), Some(mid)) = (cursor_ts, cursor_meta_id) {
+        let local_cursor_id = mid.split_once(':').map(|(_, id)| id).unwrap_or(mid);
+        conditions.push(
+            "(updated_at < ? OR (updated_at = ? AND id > ?))".to_string(),
+        );
+        params.push(Box::new(ts));
+        params.push(Box::new(ts));
+        params.push(Box::new(local_cursor_id.to_string()));
+    }
+
+    let where_clause = build_where(&conditions);
+    let sql = format!(
+        "SELECT id, project_id, category, phase, description, steps, depends_on, status, \
+         priority, attempt_count, last_error, updated_at, session_id, commit_hash, archive_reason \
+         FROM features{where_clause} \
+         ORDER BY updated_at DESC, id ASC \
+         LIMIT {fetch_limit}"
+    );
+
+    let mut results = Vec::new();
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(
+            rusqlite::params_from_iter(params.iter().map(|p| p.as_ref())),
+            |row| {
+                let id: String = row.get(0)?;
+                let project_id: String = row.get(1)?;
+                let category: String = row.get(2)?;
+                let phase: i64 = row.get(3)?;
+                let description: String = row.get(4)?;
+                let steps: Option<String> = row.get(5)?;
+                let depends_on: Option<String> = row.get(6)?;
+                let status_str: String = row.get(7)?;
+                let priority: i64 = row.get(8)?;
+                let attempt_count: i64 = row.get(9)?;
+                let last_error: Option<String> = row.get(10)?;
+                let updated_at: Option<i64> = row.get(11)?;
+                let session_id: Option<String> = row.get(12)?;
+                let commit_hash: Option<String> = row.get(13)?;
+                let archive_reason: Option<String> = row.get(14)?;
+                Ok((
+                    id, project_id, category, phase, description, steps, depends_on, status_str,
+                    priority, attempt_count, last_error, updated_at, session_id, commit_hash,
+                    archive_reason,
+                ))
+            },
+        )?;
+        for row in rows {
+            let (
+                id, project_id, category, phase, description, steps, depends_on, status_str,
+                priority, attempt_count, last_error, updated_at, session_id, commit_hash,
+                archive_reason,
+            ) = row?;
+            let meta_id = make_composite_id(alias, &id);
+            let agg_project_id = make_composite_id(alias, &project_id);
+            results.push(ActivityItem::Feature(AggregatedFeature {
+                id,
+                project_id,
+                category,
+                phase,
+                description,
+                steps,
+                depends_on,
+                status: parse_feature_status(&status_str),
+                priority,
+                attempt_count,
+                last_error,
+                updated_at,
+                session_id,
+                commit_hash,
+                archive_reason,
+                meta_id,
+                source_db: db.path.clone(),
+                source_alias: alias.to_string(),
+                agg_project_id,
+            }));
+        }
+        Ok(())
+    })?;
+    Ok(results)
+}
+
+/// Query the activity feed across all databases, returning a paginated result.
+///
+/// Items are sorted by timestamp DESC, meta_id ASC as a tiebreaker.
+/// Pagination uses an opaque cursor string.
+pub fn query_activity_feed(
+    pool: &ConnectionPool,
+    filters: &ActivityFeedFilters,
+) -> DbResult<ActivityFeedPage> {
+    let limit = filters
+        .limit
+        .unwrap_or(ACTIVITY_FEED_DEFAULT_LIMIT)
+        .min(ACTIVITY_FEED_MAX_LIMIT)
+        .max(1);
+
+    // fetch one extra to detect whether there are more pages
+    let fetch_limit = limit + 1;
+
+    // Parse cursor
+    let (cursor_ts, cursor_meta_id): (Option<i64>, Option<String>) =
+        if let Some(ref c) = filters.cursor {
+            match decode_activity_cursor(c) {
+                Some((ts, mid)) => (Some(ts), Some(mid)),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+
+    // Determine which entity kinds to collect
+    let want_all = filters.entity_kinds.as_ref().map(|v| v.is_empty()).unwrap_or(true);
+    let wants_kind = |kind: &str| -> bool {
+        if want_all {
+            return true;
+        }
+        filters
+            .entity_kinds
+            .as_ref()
+            .map(|v| v.iter().any(|k| k == kind))
+            .unwrap_or(true)
+    };
+
+    let mut all_items: Vec<ActivityItem> = Vec::new();
+
+    for db in pool.get_active_databases() {
+        let alias = &db.alias;
+
+        if let Some(ref fa) = filters.source_alias
+            && fa != alias
+        {
+            continue;
+        }
+
+        // Resolve project_id filter to local DB id
+        let local_project_id: Option<String> = if let Some(ref pid) = filters.project_id {
+            match extract_local_id(pid, alias) {
+                Some(local) => Some(local.to_string()),
+                None => continue, // project not in this DB
+            }
+        } else {
+            None
+        };
+
+        let cursor_mid_ref = cursor_meta_id.as_deref();
+
+        if wants_kind("commit") {
+            let items = collect_commits_for_feed(
+                &db, alias, cursor_ts, cursor_mid_ref, fetch_limit,
+                local_project_id.as_deref(),
+            )?;
+            all_items.extend(items);
+        }
+
+        if wants_kind("handoff") {
+            let items = collect_handoffs_for_feed(
+                &db, alias, cursor_ts, cursor_mid_ref, fetch_limit,
+                local_project_id.as_deref(),
+            )?;
+            all_items.extend(items);
+        }
+
+        if wants_kind("feature_error") {
+            let items = collect_feature_errors_for_feed(
+                &db, alias, cursor_ts, cursor_mid_ref, fetch_limit,
+                local_project_id.as_deref(),
+            )?;
+            all_items.extend(items);
+        }
+
+        if wants_kind("quality_reflection") {
+            let items = collect_quality_reflections_for_feed(
+                &db, alias, cursor_ts, cursor_mid_ref, fetch_limit,
+                local_project_id.as_deref(),
+            )?;
+            all_items.extend(items);
+        }
+
+        if wants_kind("session") {
+            let items = collect_sessions_for_feed(
+                &db, alias, cursor_ts, cursor_mid_ref, fetch_limit,
+                local_project_id.as_deref(),
+            )?;
+            all_items.extend(items);
+        }
+
+        if wants_kind("feature") {
+            let items = collect_features_for_feed(
+                &db, alias, cursor_ts, cursor_mid_ref, fetch_limit,
+                local_project_id.as_deref(),
+            )?;
+            all_items.extend(items);
+        }
+    }
+
+    // Merge sort: timestamp DESC, meta_id ASC as tiebreaker
+    all_items.sort_by(|a, b| {
+        let ts_cmp = b.activity_timestamp().cmp(&a.activity_timestamp());
+        if ts_cmp != std::cmp::Ordering::Equal {
+            return ts_cmp;
+        }
+        a.activity_meta_id().cmp(b.activity_meta_id())
+    });
+
+    // Paginate: take limit items, detect has_more from the extra item
+    let has_more = all_items.len() > limit as usize;
+    all_items.truncate(limit as usize);
+
+    let next_cursor = if has_more {
+        all_items.last().map(|item| {
+            encode_activity_cursor(item.activity_timestamp(), item.activity_meta_id())
+        })
+    } else {
+        None
+    };
+
+    Ok(ActivityFeedPage {
+        items: all_items,
+        next_cursor,
+        has_more,
+    })
 }
 
 // ============================================================
@@ -4477,5 +5205,852 @@ mod tests {
         // Memory fields should also be at top level due to flatten
         assert!(v.get("id").is_some(), "id key missing from flattened output");
         assert!(v.get("name").is_some(), "name key missing from flattened output");
+    }
+
+    // =========================================================
+    // SEARCH_GLOBAL TESTS
+    // =========================================================
+
+    // --- Helper ---
+
+    fn insert_feature_with_desc(
+        conn: &Connection,
+        id: &str,
+        project_id: &str,
+        description: &str,
+        category: &str,
+    ) {
+        conn.execute(
+            "INSERT INTO features (id, project_id, category, phase, description, status) VALUES (?1, ?2, ?3, 1, ?4, 'pending')",
+            rusqlite::params![id, project_id, category, description],
+        )
+        .unwrap();
+    }
+
+    fn insert_session_with_notes(
+        conn: &Connection,
+        id: &str,
+        project_id: &str,
+        notes: &str,
+    ) {
+        conn.execute(
+            "INSERT INTO sessions (id, project_id, session_number, status, progress_notes) VALUES (?1, ?2, 1, 'active', ?3)",
+            rusqlite::params![id, project_id, notes],
+        )
+        .unwrap();
+    }
+
+    fn insert_feature_error_with_msg(
+        conn: &Connection,
+        id: &str,
+        feature_id: &str,
+        session_id: &str,
+        error_msg: &str,
+    ) {
+        conn.execute(
+            "INSERT INTO feature_errors (id, feature_id, session_id, error, error_type, attempt_number, created_at) VALUES (?1, ?2, ?3, ?4, 'other', 1, 1000)",
+            rusqlite::params![id, feature_id, session_id, error_msg],
+        )
+        .unwrap();
+    }
+
+    // --- Empty query always returns empty ---
+
+    #[test]
+    fn search_global_empty_query_returns_empty() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Conductor", "rust");
+        });
+        let pool = open_pool(&db);
+        let filters = GlobalSearchFilters {
+            query: "".to_string(),
+            source_alias: None,
+            entity_kinds: None,
+            per_entity_limit: None,
+        };
+        let results = search_global(&pool, &filters).unwrap();
+        assert!(results.is_empty(), "Empty query should return no results");
+    }
+
+    #[test]
+    fn search_global_whitespace_only_query_returns_empty() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Conductor", "rust");
+        });
+        let pool = open_pool(&db);
+        let filters = GlobalSearchFilters {
+            query: "   ".to_string(),
+            source_alias: None,
+            entity_kinds: None,
+            per_entity_limit: None,
+        };
+        let results = search_global(&pool, &filters).unwrap();
+        assert!(results.is_empty(), "Whitespace-only query should return no results");
+    }
+
+    // --- Empty pool returns empty ---
+
+    #[test]
+    fn search_global_empty_pool_returns_empty() {
+        let pool = ConnectionPool::new();
+        let filters = GlobalSearchFilters {
+            query: "conductor".to_string(),
+            source_alias: None,
+            entity_kinds: None,
+            per_entity_limit: None,
+        };
+        let results = search_global(&pool, &filters).unwrap();
+        assert!(results.is_empty(), "Empty pool should return no results");
+    }
+
+    // --- No matches returns empty ---
+
+    #[test]
+    fn search_global_no_matches_returns_empty() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Alpha", "rust");
+        });
+        let pool = open_pool(&db);
+        let filters = GlobalSearchFilters {
+            query: "zzz_nonexistent_xyz".to_string(),
+            source_alias: None,
+            entity_kinds: None,
+            per_entity_limit: None,
+        };
+        let results = search_global(&pool, &filters).unwrap();
+        assert!(results.is_empty(), "Query matching nothing should return empty");
+    }
+
+    // --- Project matching ---
+
+    #[test]
+    fn search_global_finds_matching_project() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "conductor-desktop", "rust");
+            insert_project(conn, "p2", "unrelated-project", "node");
+        });
+        let pool = open_pool(&db);
+        let filters = GlobalSearchFilters {
+            query: "conductor".to_string(),
+            source_alias: None,
+            entity_kinds: None,
+            per_entity_limit: None,
+        };
+        let results = search_global(&pool, &filters).unwrap();
+
+        let project_results: Vec<_> = results
+            .iter()
+            .filter(|r| r.entity_kind == conductor_core::ENTITY_KIND_PROJECT)
+            .collect();
+
+        assert_eq!(project_results.len(), 1, "Expected exactly 1 project match");
+        assert_eq!(project_results[0].entity_kind, conductor_core::ENTITY_KIND_PROJECT);
+        assert_eq!(project_results[0].search_method, "like");
+    }
+
+    // --- Feature matching ---
+
+    #[test]
+    fn search_global_finds_matching_feature() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "MyProject", "rust");
+            insert_feature_with_desc(conn, "f1", "p1", "implement global search functionality", "backend");
+            insert_feature_with_desc(conn, "f2", "p1", "add unit tests", "testing");
+        });
+        let pool = open_pool(&db);
+        let filters = GlobalSearchFilters {
+            query: "global search".to_string(),
+            source_alias: None,
+            entity_kinds: None,
+            per_entity_limit: None,
+        };
+        let results = search_global(&pool, &filters).unwrap();
+
+        let feature_results: Vec<_> = results
+            .iter()
+            .filter(|r| r.entity_kind == conductor_core::ENTITY_KIND_FEATURE)
+            .collect();
+
+        assert_eq!(feature_results.len(), 1, "Expected exactly 1 feature match");
+        assert_eq!(feature_results[0].entity_kind, conductor_core::ENTITY_KIND_FEATURE);
+        assert_eq!(feature_results[0].search_method, "like");
+    }
+
+    // --- Session matching ---
+
+    #[test]
+    fn search_global_finds_matching_session() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "MyProject", "rust");
+            insert_session_with_notes(conn, "s1", "p1", "working on authentication module");
+            insert_session_with_notes(conn, "s2", "p1", "unrelated notes");
+        });
+        let pool = open_pool(&db);
+        let filters = GlobalSearchFilters {
+            query: "authentication".to_string(),
+            source_alias: None,
+            entity_kinds: None,
+            per_entity_limit: None,
+        };
+        let results = search_global(&pool, &filters).unwrap();
+
+        let session_results: Vec<_> = results
+            .iter()
+            .filter(|r| r.entity_kind == conductor_core::ENTITY_KIND_SESSION)
+            .collect();
+
+        assert_eq!(session_results.len(), 1, "Expected exactly 1 session match");
+        assert_eq!(session_results[0].entity_kind, conductor_core::ENTITY_KIND_SESSION);
+        assert_eq!(session_results[0].search_method, "like");
+    }
+
+    // --- Error matching ---
+
+    #[test]
+    fn search_global_finds_matching_error() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "MyProject", "rust");
+            insert_feature_with_desc(conn, "f1", "p1", "some feature", "backend");
+            insert_session(conn, "s1", "p1", "active");
+            insert_feature_error_with_msg(conn, "e1", "f1", "s1", "compilation failed: undefined symbol");
+            insert_feature_error_with_msg(conn, "e2", "f1", "s1", "test passed successfully");
+        });
+        let pool = open_pool(&db);
+        let filters = GlobalSearchFilters {
+            query: "compilation failed".to_string(),
+            source_alias: None,
+            entity_kinds: None,
+            per_entity_limit: None,
+        };
+        let results = search_global(&pool, &filters).unwrap();
+
+        let error_results: Vec<_> = results
+            .iter()
+            .filter(|r| r.entity_kind == conductor_core::ENTITY_KIND_ERROR)
+            .collect();
+
+        assert_eq!(error_results.len(), 1, "Expected exactly 1 error match");
+        assert_eq!(error_results[0].entity_kind, conductor_core::ENTITY_KIND_ERROR);
+        assert_eq!(error_results[0].search_method, "like");
+    }
+
+    // --- Memory matching (LIKE path on V2 without FTS5) ---
+
+    #[test]
+    fn search_global_finds_matching_memory() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_memory_v2_with_content(conn, "m1", None, "rust borrow checker", "memory about rust", "pattern", 0.9);
+            insert_memory_v2_with_content(conn, "m2", None, "python decorators", "python stuff", "general", 0.5);
+        });
+        let pool = open_pool(&db);
+        let filters = GlobalSearchFilters {
+            query: "borrow checker".to_string(),
+            source_alias: None,
+            entity_kinds: None,
+            per_entity_limit: None,
+        };
+        let results = search_global(&pool, &filters).unwrap();
+
+        let memory_results: Vec<_> = results
+            .iter()
+            .filter(|r| r.entity_kind == conductor_core::ENTITY_KIND_MEMORY)
+            .collect();
+
+        assert_eq!(memory_results.len(), 1, "Expected exactly 1 memory match");
+        assert_eq!(memory_results[0].entity_kind, conductor_core::ENTITY_KIND_MEMORY);
+    }
+
+    // --- Multi-entity results ---
+
+    #[test]
+    fn search_global_finds_results_across_multiple_entity_kinds() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "rust-analyzer project", "rust");
+            insert_feature_with_desc(conn, "f1", "p1", "rust type inference feature", "backend");
+            insert_session_with_notes(conn, "s1", "p1", "rust borrow checker work");
+            insert_feature_error_with_msg(conn, "e1", "f1", "s1", "rust compilation error");
+            insert_memory_v2_with_content(conn, "m1", None, "rust patterns", "rust memory", "general", 0.7);
+        });
+        let pool = open_pool(&db);
+        let filters = GlobalSearchFilters {
+            query: "rust".to_string(),
+            source_alias: None,
+            entity_kinds: None,
+            per_entity_limit: None,
+        };
+        let results = search_global(&pool, &filters).unwrap();
+
+        let project_count = results.iter().filter(|r| r.entity_kind == conductor_core::ENTITY_KIND_PROJECT).count();
+        let feature_count = results.iter().filter(|r| r.entity_kind == conductor_core::ENTITY_KIND_FEATURE).count();
+        let session_count = results.iter().filter(|r| r.entity_kind == conductor_core::ENTITY_KIND_SESSION).count();
+        let error_count = results.iter().filter(|r| r.entity_kind == conductor_core::ENTITY_KIND_ERROR).count();
+        let memory_count = results.iter().filter(|r| r.entity_kind == conductor_core::ENTITY_KIND_MEMORY).count();
+
+        assert_eq!(project_count, 1, "Expected 1 project result");
+        assert_eq!(feature_count, 1, "Expected 1 feature result");
+        assert_eq!(session_count, 1, "Expected 1 session result");
+        assert_eq!(error_count, 1, "Expected 1 error result");
+        assert_eq!(memory_count, 1, "Expected 1 memory result");
+    }
+
+    // --- entity_kinds filter (allowlist) ---
+
+    #[test]
+    fn search_global_entity_kinds_filter_only_projects() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "rust project", "rust");
+            insert_feature_with_desc(conn, "f1", "p1", "rust feature description", "backend");
+            insert_session_with_notes(conn, "s1", "p1", "rust session notes");
+        });
+        let pool = open_pool(&db);
+        let filters = GlobalSearchFilters {
+            query: "rust".to_string(),
+            source_alias: None,
+            entity_kinds: Some(vec![conductor_core::ENTITY_KIND_PROJECT.to_string()]),
+            per_entity_limit: None,
+        };
+        let results = search_global(&pool, &filters).unwrap();
+
+        assert!(
+            results.iter().all(|r| r.entity_kind == conductor_core::ENTITY_KIND_PROJECT),
+            "All results should be projects when entity_kinds=[project]"
+        );
+        assert!(!results.is_empty(), "Should have at least one project result");
+    }
+
+    #[test]
+    fn search_global_entity_kinds_filter_only_features() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "rust project", "rust");
+            insert_feature_with_desc(conn, "f1", "p1", "rust feature description", "backend");
+            insert_session_with_notes(conn, "s1", "p1", "rust notes");
+        });
+        let pool = open_pool(&db);
+        let filters = GlobalSearchFilters {
+            query: "rust".to_string(),
+            source_alias: None,
+            entity_kinds: Some(vec![conductor_core::ENTITY_KIND_FEATURE.to_string()]),
+            per_entity_limit: None,
+        };
+        let results = search_global(&pool, &filters).unwrap();
+
+        assert!(
+            results.iter().all(|r| r.entity_kind == conductor_core::ENTITY_KIND_FEATURE),
+            "All results should be features when entity_kinds=[feature]"
+        );
+    }
+
+    #[test]
+    fn search_global_entity_kinds_filter_only_memories() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "rust project", "rust");
+            insert_memory_v2_with_content(conn, "m1", None, "rust patterns", "rust memory", "general", 0.7);
+        });
+        let pool = open_pool(&db);
+        let filters = GlobalSearchFilters {
+            query: "rust".to_string(),
+            source_alias: None,
+            entity_kinds: Some(vec![conductor_core::ENTITY_KIND_MEMORY.to_string()]),
+            per_entity_limit: None,
+        };
+        let results = search_global(&pool, &filters).unwrap();
+
+        assert!(
+            results.iter().all(|r| r.entity_kind == conductor_core::ENTITY_KIND_MEMORY),
+            "All results should be memories when entity_kinds=[memory]"
+        );
+    }
+
+    #[test]
+    fn search_global_entity_kinds_multiple_kinds() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "rust project", "rust");
+            insert_feature_with_desc(conn, "f1", "p1", "rust feature", "backend");
+            insert_session_with_notes(conn, "s1", "p1", "rust notes");
+        });
+        let pool = open_pool(&db);
+        let filters = GlobalSearchFilters {
+            query: "rust".to_string(),
+            source_alias: None,
+            entity_kinds: Some(vec![
+                conductor_core::ENTITY_KIND_PROJECT.to_string(),
+                conductor_core::ENTITY_KIND_FEATURE.to_string(),
+            ]),
+            per_entity_limit: None,
+        };
+        let results = search_global(&pool, &filters).unwrap();
+
+        // Sessions should not appear
+        assert!(
+            results.iter().all(|r| r.entity_kind != conductor_core::ENTITY_KIND_SESSION),
+            "Session results should be excluded when not in entity_kinds"
+        );
+        // Projects and features should appear
+        let project_count = results.iter().filter(|r| r.entity_kind == conductor_core::ENTITY_KIND_PROJECT).count();
+        let feature_count = results.iter().filter(|r| r.entity_kind == conductor_core::ENTITY_KIND_FEATURE).count();
+        assert_eq!(project_count, 1);
+        assert_eq!(feature_count, 1);
+    }
+
+    #[test]
+    fn search_global_empty_entity_kinds_searches_all() {
+        // An empty Vec in entity_kinds means search all (same as None)
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "rust project", "rust");
+            insert_feature_with_desc(conn, "f1", "p1", "rust feature", "backend");
+        });
+        let pool = open_pool(&db);
+        let filters = GlobalSearchFilters {
+            query: "rust".to_string(),
+            source_alias: None,
+            entity_kinds: Some(vec![]), // empty = search all
+            per_entity_limit: None,
+        };
+        let results = search_global(&pool, &filters).unwrap();
+
+        let project_count = results.iter().filter(|r| r.entity_kind == conductor_core::ENTITY_KIND_PROJECT).count();
+        let feature_count = results.iter().filter(|r| r.entity_kind == conductor_core::ENTITY_KIND_FEATURE).count();
+        assert_eq!(project_count, 1, "Empty entity_kinds should search all, including projects");
+        assert_eq!(feature_count, 1, "Empty entity_kinds should search all, including features");
+    }
+
+    // --- source_alias filter ---
+
+    #[test]
+    fn search_global_source_alias_filter_skips_other_dbs() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "rust project", "rust");
+        });
+        let pool = ConnectionPool::new();
+        let db_conn = pool.open_database(db.path()).unwrap();
+        let real_alias = db_conn.alias.clone();
+
+        // With the real alias, should find the project
+        let filters_real = GlobalSearchFilters {
+            query: "rust".to_string(),
+            source_alias: Some(real_alias.clone()),
+            entity_kinds: None,
+            per_entity_limit: None,
+        };
+        let results_real = search_global(&pool, &filters_real).unwrap();
+        let project_count = results_real.iter().filter(|r| r.entity_kind == conductor_core::ENTITY_KIND_PROJECT).count();
+        assert_eq!(project_count, 1, "Should find project with correct alias");
+
+        // With a wrong alias, should return empty
+        let filters_wrong = GlobalSearchFilters {
+            query: "rust".to_string(),
+            source_alias: Some("definitely-nonexistent-alias-xyz".to_string()),
+            entity_kinds: None,
+            per_entity_limit: None,
+        };
+        let results_wrong = search_global(&pool, &filters_wrong).unwrap();
+        assert!(results_wrong.is_empty(), "Should return empty with wrong source alias");
+    }
+
+    // --- per_entity_limit ---
+
+    #[test]
+    fn search_global_per_entity_limit_respected() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            for i in 0..20 {
+                insert_project(conn, &format!("p{i}"), "rust project", "rust");
+            }
+        });
+        let pool = open_pool(&db);
+        let filters = GlobalSearchFilters {
+            query: "rust".to_string(),
+            source_alias: None,
+            entity_kinds: Some(vec![conductor_core::ENTITY_KIND_PROJECT.to_string()]),
+            per_entity_limit: Some(5),
+        };
+        let results = search_global(&pool, &filters).unwrap();
+        let project_count = results.iter().filter(|r| r.entity_kind == conductor_core::ENTITY_KIND_PROJECT).count();
+        assert!(project_count <= 5, "per_entity_limit=5 should cap project results at 5, got {project_count}");
+    }
+
+    #[test]
+    fn search_global_default_per_entity_limit_is_ten() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            for i in 0..15 {
+                insert_project(conn, &format!("p{i}"), "rust project", "rust");
+            }
+        });
+        let pool = open_pool(&db);
+        let filters = GlobalSearchFilters {
+            query: "rust".to_string(),
+            source_alias: None,
+            entity_kinds: Some(vec![conductor_core::ENTITY_KIND_PROJECT.to_string()]),
+            per_entity_limit: None, // should default to 10
+        };
+        let results = search_global(&pool, &filters).unwrap();
+        let project_count = results.iter().filter(|r| r.entity_kind == conductor_core::ENTITY_KIND_PROJECT).count();
+        assert!(project_count <= 10, "Default per_entity_limit should be 10, got {project_count}");
+        assert_eq!(project_count, 10, "Should return exactly 10 when there are 15 and limit is 10");
+    }
+
+    // --- Result structure correctness ---
+
+    #[test]
+    fn search_global_result_has_correct_fields() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "proj-123", "rust conductor", "rust");
+        });
+        let pool = ConnectionPool::new();
+        let db_conn = pool.open_database(db.path()).unwrap();
+        let real_alias = db_conn.alias.clone();
+
+        let filters = GlobalSearchFilters {
+            query: "conductor".to_string(),
+            source_alias: None,
+            entity_kinds: Some(vec![conductor_core::ENTITY_KIND_PROJECT.to_string()]),
+            per_entity_limit: None,
+        };
+        let results = search_global(&pool, &filters).unwrap();
+        assert_eq!(results.len(), 1);
+
+        let r = &results[0];
+        assert_eq!(r.entity_kind, conductor_core::ENTITY_KIND_PROJECT);
+        assert_eq!(r.search_method, "like");
+        assert_eq!(r.rank, 0.0, "LIKE-based results should have rank 0.0");
+        assert_eq!(r.source_alias, real_alias);
+        // id should be composite: alias:proj-123
+        assert!(r.id.ends_with(":proj-123"), "id should be composite alias:id, got: {}", r.id);
+        assert!(r.id.contains(':'));
+        // entity should be a JSON object
+        assert!(r.entity.is_object(), "entity should be a JSON object");
+    }
+
+    #[test]
+    fn search_global_result_serializes_entity_kind_field() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "conductor", "rust");
+        });
+        let pool = open_pool(&db);
+        let filters = GlobalSearchFilters {
+            query: "conductor".to_string(),
+            source_alias: None,
+            entity_kinds: Some(vec![conductor_core::ENTITY_KIND_PROJECT.to_string()]),
+            per_entity_limit: None,
+        };
+        let results = search_global(&pool, &filters).unwrap();
+        assert_eq!(results.len(), 1);
+
+        let json = serde_json::to_string(&results[0]).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+
+        // GlobalSearchResult uses renamed fields
+        assert!(v.get("_entityKind").is_some(), "_entityKind key missing");
+        assert_eq!(v["_entityKind"], conductor_core::ENTITY_KIND_PROJECT);
+        assert!(v.get("_rank").is_some(), "_rank key missing");
+        assert!(v.get("_searchMethod").is_some(), "_searchMethod key missing");
+        assert!(v.get("_id").is_some(), "_id key missing");
+        assert!(v.get("_sourceDb").is_some(), "_sourceDb key missing");
+        assert!(v.get("_sourceAlias").is_some(), "_sourceAlias key missing");
+        assert!(v.get("entity").is_some(), "entity key missing");
+    }
+
+    #[test]
+    fn search_global_feature_result_entity_contains_agg_project_id() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "MyProject", "rust");
+            insert_feature_with_desc(conn, "f1", "p1", "global search feature", "backend");
+        });
+        let pool = ConnectionPool::new();
+        let db_conn = pool.open_database(db.path()).unwrap();
+        let real_alias = db_conn.alias.clone();
+
+        let filters = GlobalSearchFilters {
+            query: "global search".to_string(),
+            source_alias: None,
+            entity_kinds: Some(vec![conductor_core::ENTITY_KIND_FEATURE.to_string()]),
+            per_entity_limit: None,
+        };
+        let results = search_global(&pool, &filters).unwrap();
+        assert_eq!(results.len(), 1);
+
+        let entity = &results[0].entity;
+        assert!(entity.is_object(), "entity should be a JSON object");
+
+        // AggregatedFeature._projectId should be alias:p1
+        let agg_project_id = entity.get("_projectId").expect("_projectId missing from feature entity");
+        let expected_agg_proj = format!("{real_alias}:p1");
+        assert_eq!(agg_project_id.as_str().unwrap(), expected_agg_proj);
+    }
+
+    #[test]
+    fn search_global_error_result_entity_contains_agg_feature_and_session_ids() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "MyProject", "rust");
+            insert_feature_with_desc(conn, "f1", "p1", "some feature", "backend");
+            insert_session(conn, "s1", "p1", "active");
+            insert_feature_error_with_msg(conn, "e1", "f1", "s1", "compilation failure");
+        });
+        let pool = ConnectionPool::new();
+        let db_conn = pool.open_database(db.path()).unwrap();
+        let real_alias = db_conn.alias.clone();
+
+        let filters = GlobalSearchFilters {
+            query: "compilation".to_string(),
+            source_alias: None,
+            entity_kinds: Some(vec![conductor_core::ENTITY_KIND_ERROR.to_string()]),
+            per_entity_limit: None,
+        };
+        let results = search_global(&pool, &filters).unwrap();
+        assert_eq!(results.len(), 1);
+
+        let entity = &results[0].entity;
+        let agg_feature_id = entity.get("_featureId").expect("_featureId missing from error entity");
+        let agg_session_id = entity.get("_sessionId").expect("_sessionId missing from error entity");
+
+        assert_eq!(agg_feature_id.as_str().unwrap(), format!("{real_alias}:f1"));
+        assert_eq!(agg_session_id.as_str().unwrap(), format!("{real_alias}:s1"));
+    }
+
+    #[test]
+    fn search_global_session_result_entity_contains_agg_project_id() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "MyProject", "rust");
+            insert_session_with_notes(conn, "s1", "p1", "global search session notes");
+        });
+        let pool = ConnectionPool::new();
+        let db_conn = pool.open_database(db.path()).unwrap();
+        let real_alias = db_conn.alias.clone();
+
+        let filters = GlobalSearchFilters {
+            query: "global search".to_string(),
+            source_alias: None,
+            entity_kinds: Some(vec![conductor_core::ENTITY_KIND_SESSION.to_string()]),
+            per_entity_limit: None,
+        };
+        let results = search_global(&pool, &filters).unwrap();
+        assert_eq!(results.len(), 1);
+
+        let entity = &results[0].entity;
+        let agg_project_id = entity.get("_projectId").expect("_projectId missing from session entity");
+        assert_eq!(agg_project_id.as_str().unwrap(), format!("{real_alias}:p1"));
+    }
+
+    // --- Results sorted by rank (memories with FTS5 rank > 0 sort first) ---
+
+    #[test]
+    fn search_global_results_sorted_by_rank_descending() {
+        // Add non-memory results (rank=0.0) alongside a memory to ensure sorting
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "rust stuff", "rust");
+            insert_memory_v2_with_content(conn, "m1", None, "rust thing", "rust content", "general", 0.9);
+        });
+        let pool = open_pool(&db);
+        let filters = GlobalSearchFilters {
+            query: "rust".to_string(),
+            source_alias: None,
+            entity_kinds: None,
+            per_entity_limit: None,
+        };
+        let results = search_global(&pool, &filters).unwrap();
+
+        // Verify results are ordered rank descending (no rank should be > the previous)
+        for i in 1..results.len() {
+            assert!(
+                results[i - 1].rank >= results[i].rank,
+                "Results should be sorted by rank descending, but results[{}].rank ({}) < results[{}].rank ({})",
+                i - 1,
+                results[i - 1].rank,
+                i,
+                results[i].rank
+            );
+        }
+    }
+
+    // --- ENTITY_KIND constants have correct string values ---
+
+    #[test]
+    fn entity_kind_constants_have_correct_values() {
+        assert_eq!(conductor_core::ENTITY_KIND_PROJECT, "project");
+        assert_eq!(conductor_core::ENTITY_KIND_FEATURE, "feature");
+        assert_eq!(conductor_core::ENTITY_KIND_MEMORY, "memory");
+        assert_eq!(conductor_core::ENTITY_KIND_SESSION, "session");
+        assert_eq!(conductor_core::ENTITY_KIND_ERROR, "error");
+    }
+
+    // --- GlobalSearchFilters serialization (camelCase keys) ---
+
+    #[test]
+    fn global_search_filters_serializes_camel_case() {
+        let filters = GlobalSearchFilters {
+            query: "test query".to_string(),
+            source_alias: Some("local".to_string()),
+            entity_kinds: Some(vec!["project".to_string(), "feature".to_string()]),
+            per_entity_limit: Some(20),
+        };
+        let json = serde_json::to_string(&filters).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+
+        assert!(v.get("query").is_some(), "query key missing");
+        assert!(v.get("sourceAlias").is_some(), "sourceAlias key missing (should be camelCase)");
+        assert!(v.get("entityKinds").is_some(), "entityKinds key missing (should be camelCase)");
+        assert!(v.get("perEntityLimit").is_some(), "perEntityLimit key missing (should be camelCase)");
+        assert_eq!(v["query"], "test query");
+        assert_eq!(v["sourceAlias"], "local");
+        assert_eq!(v["perEntityLimit"], 20);
+        let kinds = v["entityKinds"].as_array().unwrap();
+        assert_eq!(kinds.len(), 2);
+    }
+
+    #[test]
+    fn global_search_filters_roundtrip() {
+        let filters = GlobalSearchFilters {
+            query: "search term".to_string(),
+            source_alias: None,
+            entity_kinds: Some(vec!["memory".to_string()]),
+            per_entity_limit: Some(5),
+        };
+        let json = serde_json::to_string(&filters).unwrap();
+        let restored: GlobalSearchFilters = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(restored.query, "search term");
+        assert!(restored.source_alias.is_none());
+        assert_eq!(restored.entity_kinds, Some(vec!["memory".to_string()]));
+        assert_eq!(restored.per_entity_limit, Some(5));
+    }
+
+    // --- GlobalSearchResult serialization ---
+
+    #[test]
+    fn global_search_result_serializes_renamed_fields() {
+        let result = GlobalSearchResult {
+            entity_kind: "project".to_string(),
+            rank: 1.5,
+            search_method: "fts5".to_string(),
+            id: "alias:proj-1".to_string(),
+            source_db: "/path/to/db".to_string(),
+            source_alias: "myalias".to_string(),
+            entity: serde_json::json!({"name": "Test Project"}),
+        };
+        let json = serde_json::to_string(&result).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(v["_entityKind"], "project");
+        assert_eq!(v["_rank"], 1.5);
+        assert_eq!(v["_searchMethod"], "fts5");
+        assert_eq!(v["_id"], "alias:proj-1");
+        assert_eq!(v["_sourceDb"], "/path/to/db");
+        assert_eq!(v["_sourceAlias"], "myalias");
+        assert!(v.get("entity").is_some());
+    }
+
+    #[test]
+    fn global_search_result_roundtrip() {
+        let result = GlobalSearchResult {
+            entity_kind: conductor_core::ENTITY_KIND_MEMORY.to_string(),
+            rank: 2.7,
+            search_method: "like".to_string(),
+            id: "alias:mem-abc".to_string(),
+            source_db: "/data/db.sqlite".to_string(),
+            source_alias: "alias".to_string(),
+            entity: serde_json::json!({"id": "mem-abc", "name": "some memory"}),
+        };
+        let json = serde_json::to_string(&result).unwrap();
+        let restored: GlobalSearchResult = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(restored.entity_kind, conductor_core::ENTITY_KIND_MEMORY);
+        assert_eq!(restored.rank, 2.7);
+        assert_eq!(restored.search_method, "like");
+        assert_eq!(restored.id, "alias:mem-abc");
+        assert_eq!(restored.source_alias, "alias");
+    }
+
+    // --- V1 DB: search_global still works (no FTS5 tables) ---
+
+    #[test]
+    fn search_global_works_on_v1_db() {
+        // V1 DBs have memories with integer importance and no FTS table
+        let db = create_v1_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "rust v1 project", "rust");
+        });
+        let pool = open_pool(&db);
+        let filters = GlobalSearchFilters {
+            query: "rust".to_string(),
+            source_alias: None,
+            entity_kinds: Some(vec![conductor_core::ENTITY_KIND_PROJECT.to_string()]),
+            per_entity_limit: None,
+        };
+        let results = search_global(&pool, &filters).unwrap();
+        assert_eq!(results.len(), 1, "V1 DB should return project results");
+        assert_eq!(results[0].entity_kind, conductor_core::ENTITY_KIND_PROJECT);
+    }
+
+    // --- Feature category also matched ---
+
+    #[test]
+    fn search_global_feature_matched_by_category() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "MyProject", "rust");
+            // category matches query, description does not
+            conn.execute(
+                "INSERT INTO features (id, project_id, category, phase, description, status) VALUES ('f1', 'p1', 'rust-backend', 1, 'generic description', 'pending')",
+                [],
+            )
+            .unwrap();
+        });
+        let pool = open_pool(&db);
+        let filters = GlobalSearchFilters {
+            query: "rust-backend".to_string(),
+            source_alias: None,
+            entity_kinds: Some(vec![conductor_core::ENTITY_KIND_FEATURE.to_string()]),
+            per_entity_limit: None,
+        };
+        let results = search_global(&pool, &filters).unwrap();
+        assert_eq!(results.len(), 1, "Feature should be found by category match");
+    }
+
+    // --- Error matched by stack_trace ---
+
+    #[test]
+    fn search_global_error_matched_by_stack_trace() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "MyProject", "rust");
+            insert_feature_with_desc(conn, "f1", "p1", "feature", "backend");
+            insert_session(conn, "s1", "p1", "active");
+            // Insert error with stack trace but generic error message
+            conn.execute(
+                "INSERT INTO feature_errors (id, feature_id, session_id, error, error_type, stack_trace, attempt_number, created_at) VALUES ('e1', 'f1', 's1', 'generic error', 'other', 'at main::special_function line 42', 1, 1000)",
+                [],
+            ).unwrap();
+        });
+        let pool = open_pool(&db);
+        let filters = GlobalSearchFilters {
+            query: "special_function".to_string(),
+            source_alias: None,
+            entity_kinds: Some(vec![conductor_core::ENTITY_KIND_ERROR.to_string()]),
+            per_entity_limit: None,
+        };
+        let results = search_global(&pool, &filters).unwrap();
+        assert_eq!(results.len(), 1, "Error should be found by stack_trace match");
     }
 }
