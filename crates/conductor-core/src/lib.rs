@@ -600,6 +600,61 @@ pub struct FeatureErrorFilters {
     pub limit: Option<i64>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemorySearchFilters {
+    pub query: String,
+    pub source_alias: Option<String>,
+    pub project_id: Option<String>,
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemorySearchResult {
+    #[serde(flatten)]
+    pub memory: AggregatedMemory,
+    #[serde(rename = "_rank")]
+    pub rank: f64,
+    #[serde(rename = "_searchMethod")]
+    pub search_method: String,
+}
+
+// ===================
+// GLOBAL SEARCH
+// ===================
+
+pub const ENTITY_KIND_PROJECT: &str = "project";
+pub const ENTITY_KIND_FEATURE: &str = "feature";
+pub const ENTITY_KIND_MEMORY: &str = "memory";
+pub const ENTITY_KIND_SESSION: &str = "session";
+pub const ENTITY_KIND_ERROR: &str = "error";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalSearchFilters {
+    pub query: String,
+    pub source_alias: Option<String>,
+    pub entity_kinds: Option<Vec<String>>,
+    pub per_entity_limit: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GlobalSearchResult {
+    #[serde(rename = "_entityKind")]
+    pub entity_kind: String,
+    #[serde(rename = "_rank")]
+    pub rank: f64,
+    #[serde(rename = "_searchMethod")]
+    pub search_method: String,
+    #[serde(rename = "_id")]
+    pub id: String,
+    #[serde(rename = "_sourceDb")]
+    pub source_db: String,
+    #[serde(rename = "_sourceAlias")]
+    pub source_alias: String,
+    pub entity: serde_json::Value,
+}
+
 // ===================
 // CONFIG
 // ===================

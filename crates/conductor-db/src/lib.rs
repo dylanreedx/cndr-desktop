@@ -19,4 +19,6 @@ pub use queries::{
     query_quality_reflections,
     query_sessions,
     query_stats,
+    search_global,
+    search_memories,
 };

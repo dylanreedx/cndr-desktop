@@ -8,8 +8,11 @@ use conductor_core::{
     AggregatedCommit, AggregatedFeature, AggregatedFeatureError, AggregatedHandoff,
     AggregatedMemory, AggregatedMemoryAssociation, AggregatedProject, AggregatedQualityReflection,
     AggregatedSession, CommitFilters, DashboardStats, ErrorType, FeatureErrorFilters,
-    FeatureFilters, FeatureStatus, HandoffFilters, MemoryAssociationFilters, MemoryFilters,
-    MemoryRelation, ProjectFilters, QualityFilters, ReflectionType, SessionFilters, SessionStatus,
+    FeatureFilters, FeatureStatus, GlobalSearchFilters, GlobalSearchResult, HandoffFilters,
+    MemoryAssociationFilters, MemoryFilters, MemoryRelation, MemorySearchFilters,
+    MemorySearchResult, ProjectFilters, QualityFilters, ReflectionType, SessionFilters,
+    SessionStatus, ENTITY_KIND_ERROR, ENTITY_KIND_FEATURE, ENTITY_KIND_MEMORY,
+    ENTITY_KIND_PROJECT, ENTITY_KIND_SESSION,
     get_effective_session_status, make_composite_id, parse_composite_id,
 };
 
@@ -714,7 +717,316 @@ pub fn query_memories(
 }
 
 // ============================================================
-// 5. QUERY MEMORY ASSOCIATIONS
+// 5. SEARCH MEMORIES (FTS5 with LIKE fallback)
+// ============================================================
+
+/// Attempt a full-text FTS5 search against the memory_fts virtual table.
+/// Returns Ok(Some(rows)) on success, Ok(None) if FTS5 is unavailable or fails.
+fn try_fts5_search(
+    db: &crate::connection::DbConnection,
+    alias: &str,
+    filters: &MemorySearchFilters,
+    local_project_id: Option<&str>,
+) -> DbResult<Option<Vec<MemorySearchResult>>> {
+    let mut results = Vec::new();
+
+    let project_filter = if let Some(pid) = local_project_id {
+        format!(" AND m.project_id = '{}'", pid.replace('\'', "''"))
+    } else {
+        String::new()
+    };
+
+    let sql = format!(
+        "SELECT m.id, m.project_id, m.name, m.content, m.tags, m.memory_type, \
+         m.importance, m.access_count, m.created_at, m.last_accessed_at, \
+         -bm25(memory_fts) AS rank \
+         FROM memory_fts \
+         JOIN memories m ON memory_fts.rowid = m.rowid \
+         WHERE memory_fts MATCH ?{project_filter} \
+         ORDER BY rank DESC"
+    );
+
+    let query = filters.query.clone();
+    let outcome: DbResult<()> = db.with_conn(|conn| {
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params![query], |row| {
+            let id: String = row.get(0)?;
+            let project_id: Option<String> = row.get(1)?;
+            let name: String = row.get(2)?;
+            let content: String = row.get(3)?;
+            let tags: Option<String> = row.get(4)?;
+            let memory_type: String = row.get(5)?;
+            let importance: f64 = row.get(6)?;
+            let access_count: i64 = row.get(7)?;
+            let created_at: i64 = row.get(8)?;
+            let last_accessed_at: Option<i64> = row.get(9)?;
+            let rank: f64 = row.get(10)?;
+            Ok((
+                id, project_id, name, content, tags, memory_type,
+                importance, access_count, created_at, last_accessed_at, rank,
+            ))
+        })?;
+
+        for row in rows {
+            let (id, project_id, name, content, tags, memory_type,
+                 importance, access_count, created_at, last_accessed_at, rank) = row?;
+            let parsed_tags: Vec<String> = tags
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default();
+            let meta_id = make_composite_id(alias, &id);
+            let agg_project_id = project_id.as_deref().map(|pid| make_composite_id(alias, pid));
+            results.push(MemorySearchResult {
+                memory: AggregatedMemory {
+                    id,
+                    project_id,
+                    name,
+                    content,
+                    tags,
+                    memory_type,
+                    importance,
+                    access_count,
+                    created_at,
+                    last_accessed_at,
+                    meta_id,
+                    source_db: db.path.clone(),
+                    source_alias: alias.to_string(),
+                    agg_project_id,
+                    parsed_tags,
+                    effective_importance: importance,
+                    is_legacy: false,
+                },
+                rank,
+                search_method: "fts5".to_string(),
+            });
+        }
+        Ok(())
+    });
+
+    match outcome {
+        Ok(()) => Ok(Some(results)),
+        Err(_) => Ok(None), // FTS5 unavailable or query failed — signal fallback
+    }
+}
+
+/// LIKE-based search fallback: matches name or content with '%query%'.
+fn like_search(
+    db: &crate::connection::DbConnection,
+    alias: &str,
+    filters: &MemorySearchFilters,
+    local_project_id: Option<&str>,
+    is_v2: bool,
+) -> DbResult<Vec<MemorySearchResult>> {
+    let mut results = Vec::new();
+    let pattern = format!("%{}%", filters.query);
+
+    if is_v2 {
+        let mut conditions = vec!["(name LIKE ? OR content LIKE ?)".to_string()];
+        let mut params: Vec<Box<dyn ToSql>> = vec![
+            Box::new(pattern.clone()),
+            Box::new(pattern.clone()),
+        ];
+
+        if let Some(pid) = local_project_id {
+            conditions.push("project_id = ?".to_string());
+            params.push(Box::new(pid.to_string()));
+        }
+
+        let where_clause = build_where(&conditions);
+        let mut sql = format!(
+            "SELECT id, project_id, name, content, tags, memory_type, importance, \
+             access_count, created_at, last_accessed_at FROM memories{where_clause}"
+        );
+        if let Some(limit) = filters.limit {
+            sql.push_str(&format!(" LIMIT {limit}"));
+        }
+
+        db.with_conn(|conn| {
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(
+                rusqlite::params_from_iter(params.iter().map(|p| p.as_ref())),
+                |row| {
+                    let id: String = row.get(0)?;
+                    let project_id: Option<String> = row.get(1)?;
+                    let name: String = row.get(2)?;
+                    let content: String = row.get(3)?;
+                    let tags: Option<String> = row.get(4)?;
+                    let memory_type: String = row.get(5)?;
+                    let importance: f64 = row.get(6)?;
+                    let access_count: i64 = row.get(7)?;
+                    let created_at: i64 = row.get(8)?;
+                    let last_accessed_at: Option<i64> = row.get(9)?;
+                    Ok((id, project_id, name, content, tags, memory_type,
+                        importance, access_count, created_at, last_accessed_at))
+                },
+            )?;
+
+            for row in rows {
+                let (id, project_id, name, content, tags, memory_type,
+                     importance, access_count, created_at, last_accessed_at) = row?;
+                let parsed_tags: Vec<String> = tags
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or_default();
+                let meta_id = make_composite_id(alias, &id);
+                let agg_project_id = project_id.as_deref().map(|pid| make_composite_id(alias, pid));
+                results.push(MemorySearchResult {
+                    memory: AggregatedMemory {
+                        id,
+                        project_id,
+                        name,
+                        content,
+                        tags,
+                        memory_type,
+                        importance,
+                        access_count,
+                        created_at,
+                        last_accessed_at,
+                        meta_id,
+                        source_db: db.path.clone(),
+                        source_alias: alias.to_string(),
+                        agg_project_id,
+                        parsed_tags,
+                        effective_importance: importance,
+                        is_legacy: false,
+                    },
+                    rank: 0.0,
+                    search_method: "like".to_string(),
+                });
+            }
+            Ok(())
+        })?;
+    } else {
+        // V1: only id, project_id, name, content, importance (integer)
+        let mut conditions = vec!["(name LIKE ? OR content LIKE ?)".to_string()];
+        let mut params: Vec<Box<dyn ToSql>> = vec![
+            Box::new(pattern.clone()),
+            Box::new(pattern.clone()),
+        ];
+
+        if let Some(pid) = local_project_id {
+            conditions.push("project_id = ?".to_string());
+            params.push(Box::new(pid.to_string()));
+        }
+
+        let where_clause = build_where(&conditions);
+        let mut sql = format!(
+            "SELECT id, project_id, name, content, importance FROM memories{where_clause}"
+        );
+        if let Some(limit) = filters.limit {
+            sql.push_str(&format!(" LIMIT {limit}"));
+        }
+
+        db.with_conn(|conn| {
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(
+                rusqlite::params_from_iter(params.iter().map(|p| p.as_ref())),
+                |row| {
+                    let id: String = row.get(0)?;
+                    let project_id: Option<String> = row.get(1)?;
+                    let name: String = row.get(2)?;
+                    let content: String = row.get(3)?;
+                    let raw_importance: Option<i64> = row.get(4)?;
+                    Ok((id, project_id, name, content, raw_importance))
+                },
+            )?;
+
+            for row in rows {
+                let (id, project_id, name, content, raw_importance) = row?;
+                let importance = normalize_memory_importance(raw_importance);
+                let memory_type = normalize_memory_type(None);
+                let access_count = normalize_memory_access_count(None);
+                let is_legacy = raw_importance.is_none();
+                let meta_id = make_composite_id(alias, &id);
+                let agg_project_id = project_id.as_deref().map(|pid| make_composite_id(alias, pid));
+                results.push(MemorySearchResult {
+                    memory: AggregatedMemory {
+                        id,
+                        project_id,
+                        name,
+                        content,
+                        tags: None,
+                        memory_type,
+                        importance,
+                        access_count,
+                        created_at: 0,
+                        last_accessed_at: None,
+                        meta_id,
+                        source_db: db.path.clone(),
+                        source_alias: alias.to_string(),
+                        agg_project_id,
+                        parsed_tags: Vec::new(),
+                        effective_importance: importance,
+                        is_legacy,
+                    },
+                    rank: 0.0,
+                    search_method: "like".to_string(),
+                });
+            }
+            Ok(())
+        })?;
+    }
+
+    Ok(results)
+}
+
+pub fn search_memories(
+    pool: &ConnectionPool,
+    filters: &MemorySearchFilters,
+) -> DbResult<Vec<MemorySearchResult>> {
+    let mut results = Vec::new();
+
+    for db in pool.get_active_databases() {
+        let alias = &db.alias;
+
+        if let Some(ref fa) = filters.source_alias
+            && fa != alias
+        {
+            continue;
+        }
+
+        // Resolve project_id filter to a local ID for this DB
+        let local_project_id: Option<String> = if let Some(ref pid) = filters.project_id {
+            match extract_local_id(pid, alias) {
+                Some(local) => Some(local.to_string()),
+                None => continue, // project not in this DB
+            }
+        } else {
+            None
+        };
+
+        let is_v2 = db.schema_version == SchemaVersion::V2;
+
+        // V2 DBs: try FTS5 first, fall back to LIKE on any error
+        if is_v2 {
+            match try_fts5_search(&db, alias, filters, local_project_id.as_deref())? {
+                Some(mut fts_results) => {
+                    // Apply limit after FTS5 (bm25 ordering already done in SQL)
+                    if let Some(limit) = filters.limit {
+                        fts_results.truncate(limit as usize);
+                    }
+                    results.extend(fts_results);
+                    continue;
+                }
+                None => {
+                    // FTS5 failed — fall through to LIKE
+                }
+            }
+        }
+
+        // V1 DBs and V2 FTS5 fallback: use LIKE search
+        let like_results = like_search(&db, alias, filters, local_project_id.as_deref(), is_v2)?;
+        results.extend(like_results);
+    }
+
+    // Sort all accumulated results by rank descending (FTS5 results rank > 0, LIKE results rank = 0)
+    results.sort_by(|a, b| b.rank.partial_cmp(&a.rank).unwrap_or(std::cmp::Ordering::Equal));
+
+    Ok(results)
+}
+
+// ============================================================
+// 6. QUERY MEMORY ASSOCIATIONS
 // ============================================================
 
 pub fn query_memory_associations(
@@ -1460,6 +1772,438 @@ pub fn query_stats(pool: &ConnectionPool) -> DbResult<DashboardStats> {
         unresolved_issues,
         database_count,
     })
+}
+
+// ============================================================
+// 11. GLOBAL SEARCH
+// ============================================================
+
+/// Search projects by name or workspace_path using LIKE.
+fn search_projects_in_db(
+    db: &crate::connection::DbConnection,
+    alias: &str,
+    query: &str,
+    limit: i64,
+) -> DbResult<Vec<GlobalSearchResult>> {
+    let pattern = format!("%{query}%");
+    let sql = format!(
+        "SELECT id, name, project_type, workspace_path, depends_on, ready_threshold, created_at \
+         FROM projects \
+         WHERE name LIKE ? OR workspace_path LIKE ? \
+         LIMIT {limit}"
+    );
+
+    let mut results = Vec::new();
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params![pattern, pattern], |row| {
+            let id: String = row.get(0)?;
+            let name: String = row.get(1)?;
+            let project_type: String = row.get(2)?;
+            let workspace_path: Option<String> = row.get(3)?;
+            let depends_on: Option<String> = row.get(4)?;
+            let ready_threshold: i64 = row.get(5)?;
+            let created_at: i64 = row.get(6)?;
+            Ok((id, name, project_type, workspace_path, depends_on, ready_threshold, created_at))
+        })?;
+
+        for row in rows {
+            let (id, name, project_type, workspace_path, depends_on, ready_threshold, created_at) =
+                row?;
+            let meta_id = make_composite_id(alias, &id);
+            let display_name = format!("{name} ({alias})");
+            let agg = AggregatedProject {
+                id,
+                name,
+                project_type,
+                workspace_path,
+                depends_on,
+                ready_threshold,
+                created_at,
+                meta_id: meta_id.clone(),
+                source_db: db.path.clone(),
+                source_alias: alias.to_string(),
+                display_name,
+            };
+            let entity = serde_json::to_value(&agg).unwrap_or(serde_json::Value::Null);
+            results.push(GlobalSearchResult {
+                entity_kind: ENTITY_KIND_PROJECT.to_string(),
+                rank: 0.0,
+                search_method: "like".to_string(),
+                id: meta_id,
+                source_db: db.path.clone(),
+                source_alias: alias.to_string(),
+                entity,
+            });
+        }
+        Ok(())
+    })?;
+
+    Ok(results)
+}
+
+/// Search features by description or category using LIKE.
+fn search_features_in_db(
+    db: &crate::connection::DbConnection,
+    alias: &str,
+    query: &str,
+    limit: i64,
+) -> DbResult<Vec<GlobalSearchResult>> {
+    let pattern = format!("%{query}%");
+    let sql = format!(
+        "SELECT id, project_id, category, phase, description, steps, depends_on, status, \
+         priority, attempt_count, last_error, updated_at, session_id, commit_hash, archive_reason \
+         FROM features \
+         WHERE description LIKE ? OR category LIKE ? \
+         LIMIT {limit}"
+    );
+
+    let mut results = Vec::new();
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params![pattern, pattern], |row| {
+            let id: String = row.get(0)?;
+            let project_id: String = row.get(1)?;
+            let category: String = row.get(2)?;
+            let phase: i64 = row.get(3)?;
+            let description: String = row.get(4)?;
+            let steps: Option<String> = row.get(5)?;
+            let depends_on: Option<String> = row.get(6)?;
+            let status_str: String = row.get(7)?;
+            let priority: i64 = row.get(8)?;
+            let attempt_count: i64 = row.get(9)?;
+            let last_error: Option<String> = row.get(10)?;
+            let updated_at: Option<i64> = row.get(11)?;
+            let session_id: Option<String> = row.get(12)?;
+            let commit_hash: Option<String> = row.get(13)?;
+            let archive_reason: Option<String> = row.get(14)?;
+            Ok((
+                id, project_id, category, phase, description, steps, depends_on, status_str,
+                priority, attempt_count, last_error, updated_at, session_id, commit_hash,
+                archive_reason,
+            ))
+        })?;
+
+        for row in rows {
+            let (
+                id, project_id, category, phase, description, steps, depends_on, status_str,
+                priority, attempt_count, last_error, updated_at, session_id, commit_hash,
+                archive_reason,
+            ) = row?;
+            let meta_id = make_composite_id(alias, &id);
+            let agg_project_id = make_composite_id(alias, &project_id);
+            let agg = AggregatedFeature {
+                id,
+                project_id,
+                category,
+                phase,
+                description,
+                steps,
+                depends_on,
+                status: parse_feature_status(&status_str),
+                priority,
+                attempt_count,
+                last_error,
+                updated_at,
+                session_id,
+                commit_hash,
+                archive_reason,
+                meta_id: meta_id.clone(),
+                source_db: db.path.clone(),
+                source_alias: alias.to_string(),
+                agg_project_id,
+            };
+            let entity = serde_json::to_value(&agg).unwrap_or(serde_json::Value::Null);
+            results.push(GlobalSearchResult {
+                entity_kind: ENTITY_KIND_FEATURE.to_string(),
+                rank: 0.0,
+                search_method: "like".to_string(),
+                id: meta_id,
+                source_db: db.path.clone(),
+                source_alias: alias.to_string(),
+                entity,
+            });
+        }
+        Ok(())
+    })?;
+
+    Ok(results)
+}
+
+/// Search sessions by progress_notes using LIKE.
+fn search_sessions_in_db(
+    db: &crate::connection::DbConnection,
+    alias: &str,
+    query: &str,
+    limit: i64,
+) -> DbResult<Vec<GlobalSearchResult>> {
+    let pattern = format!("%{query}%");
+    let now = now_secs();
+    let sql = format!(
+        "SELECT id, project_id, session_number, status, is_initializer, started_at, \
+         completed_at, progress_notes \
+         FROM sessions \
+         WHERE progress_notes LIKE ? \
+         LIMIT {limit}"
+    );
+
+    let mut results = Vec::new();
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params![pattern], |row| {
+            let id: String = row.get(0)?;
+            let project_id: String = row.get(1)?;
+            let session_number: i64 = row.get(2)?;
+            let status_str: String = row.get(3)?;
+            let is_initializer: i64 = row.get(4)?;
+            let started_at: Option<i64> = row.get(5)?;
+            let completed_at: Option<i64> = row.get(6)?;
+            let progress_notes: Option<String> = row.get(7)?;
+            Ok((
+                id, project_id, session_number, status_str, is_initializer, started_at,
+                completed_at, progress_notes,
+            ))
+        })?;
+
+        for row in rows {
+            let (
+                id, project_id, session_number, status_str, is_initializer, started_at,
+                completed_at, progress_notes,
+            ) = row?;
+            let status = parse_session_status(&status_str);
+            let session_for_status = conductor_core::Session {
+                id: id.clone(),
+                project_id: project_id.clone(),
+                session_number,
+                status: status.clone(),
+                is_initializer,
+                started_at,
+                completed_at,
+                progress_notes: progress_notes.clone(),
+            };
+            let effective = get_effective_session_status(&session_for_status, now);
+            let display_status = if effective != status { Some(effective) } else { None };
+
+            let meta_id = make_composite_id(alias, &id);
+            let agg_project_id = make_composite_id(alias, &project_id);
+            let agg = AggregatedSession {
+                id,
+                project_id,
+                session_number,
+                status,
+                is_initializer,
+                started_at,
+                completed_at,
+                progress_notes,
+                meta_id: meta_id.clone(),
+                source_db: db.path.clone(),
+                source_alias: alias.to_string(),
+                agg_project_id,
+                display_status,
+            };
+            let entity = serde_json::to_value(&agg).unwrap_or(serde_json::Value::Null);
+            results.push(GlobalSearchResult {
+                entity_kind: ENTITY_KIND_SESSION.to_string(),
+                rank: 0.0,
+                search_method: "like".to_string(),
+                id: meta_id,
+                source_db: db.path.clone(),
+                source_alias: alias.to_string(),
+                entity,
+            });
+        }
+        Ok(())
+    })?;
+
+    Ok(results)
+}
+
+/// Search feature_errors by error or stack_trace using LIKE.
+fn search_errors_in_db(
+    db: &crate::connection::DbConnection,
+    alias: &str,
+    query: &str,
+    limit: i64,
+) -> DbResult<Vec<GlobalSearchResult>> {
+    let pattern = format!("%{query}%");
+    let sql = format!(
+        "SELECT id, feature_id, session_id, error, error_type, stack_trace, attempt_number, \
+         created_at \
+         FROM feature_errors \
+         WHERE error LIKE ? OR stack_trace LIKE ? \
+         LIMIT {limit}"
+    );
+
+    let mut results = Vec::new();
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params![pattern, pattern], |row| {
+            let id: String = row.get(0)?;
+            let feature_id: String = row.get(1)?;
+            let session_id: String = row.get(2)?;
+            let error: String = row.get(3)?;
+            let error_type_str: String = row.get(4)?;
+            let stack_trace: Option<String> = row.get(5)?;
+            let attempt_number: i64 = row.get(6)?;
+            let created_at: i64 = row.get(7)?;
+            Ok((
+                id, feature_id, session_id, error, error_type_str, stack_trace, attempt_number,
+                created_at,
+            ))
+        })?;
+
+        for row in rows {
+            let (
+                id, feature_id, session_id, error, error_type_str, stack_trace, attempt_number,
+                created_at,
+            ) = row?;
+            let meta_id = make_composite_id(alias, &id);
+            let agg_feature_id = make_composite_id(alias, &feature_id);
+            let agg_session_id = make_composite_id(alias, &session_id);
+            let agg = AggregatedFeatureError {
+                id,
+                feature_id,
+                session_id,
+                error,
+                error_type: parse_error_type(&error_type_str),
+                stack_trace,
+                attempt_number,
+                created_at,
+                meta_id: meta_id.clone(),
+                source_db: db.path.clone(),
+                source_alias: alias.to_string(),
+                agg_feature_id,
+                agg_session_id,
+            };
+            let entity = serde_json::to_value(&agg).unwrap_or(serde_json::Value::Null);
+            results.push(GlobalSearchResult {
+                entity_kind: ENTITY_KIND_ERROR.to_string(),
+                rank: 0.0,
+                search_method: "like".to_string(),
+                id: meta_id,
+                source_db: db.path.clone(),
+                source_alias: alias.to_string(),
+                entity,
+            });
+        }
+        Ok(())
+    })?;
+
+    Ok(results)
+}
+
+/// Cross-entity global search across projects, features, memories, sessions, and errors.
+/// Returns results sorted by rank descending (FTS5 memories rank > 0, all others rank = 0.0).
+pub fn search_global(
+    pool: &ConnectionPool,
+    filters: &GlobalSearchFilters,
+) -> DbResult<Vec<GlobalSearchResult>> {
+    // Early-return on empty query
+    if filters.query.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let per_entity_limit = filters.per_entity_limit.unwrap_or(10);
+
+    // Determine which entity kinds to search
+    let search_all = filters
+        .entity_kinds
+        .as_ref()
+        .map(|v| v.is_empty())
+        .unwrap_or(true);
+
+    let wants_kind = |kind: &str| -> bool {
+        if search_all {
+            return true;
+        }
+        filters
+            .entity_kinds
+            .as_ref()
+            .map(|v| v.iter().any(|k| k == kind))
+            .unwrap_or(true)
+    };
+
+    let mut results: Vec<GlobalSearchResult> = Vec::new();
+
+    for db in pool.get_active_databases() {
+        let alias = &db.alias;
+
+        if let Some(ref fa) = filters.source_alias
+            && fa != alias
+        {
+            continue;
+        }
+
+        // Projects
+        if wants_kind(ENTITY_KIND_PROJECT) {
+            let items = search_projects_in_db(&db, alias, &filters.query, per_entity_limit)?;
+            results.extend(items);
+        }
+
+        // Features
+        if wants_kind(ENTITY_KIND_FEATURE) {
+            let items = search_features_in_db(&db, alias, &filters.query, per_entity_limit)?;
+            results.extend(items);
+        }
+
+        // Sessions
+        if wants_kind(ENTITY_KIND_SESSION) {
+            let items = search_sessions_in_db(&db, alias, &filters.query, per_entity_limit)?;
+            results.extend(items);
+        }
+
+        // Errors
+        if wants_kind(ENTITY_KIND_ERROR) {
+            let items = search_errors_in_db(&db, alias, &filters.query, per_entity_limit)?;
+            results.extend(items);
+        }
+
+        // Memories — delegate to existing FTS5/LIKE helpers
+        if wants_kind(ENTITY_KIND_MEMORY) {
+            let mem_filters = MemorySearchFilters {
+                query: filters.query.clone(),
+                source_alias: Some(alias.clone()),
+                project_id: None,
+                limit: Some(per_entity_limit),
+            };
+            let is_v2 = db.schema_version == SchemaVersion::V2;
+
+            let mem_results: Vec<MemorySearchResult> = if is_v2 {
+                match try_fts5_search(&db, alias, &mem_filters, None)? {
+                    Some(mut fts_results) => {
+                        fts_results.truncate(per_entity_limit as usize);
+                        fts_results
+                    }
+                    None => like_search(&db, alias, &mem_filters, None, true)?,
+                }
+            } else {
+                like_search(&db, alias, &mem_filters, None, false)?
+            };
+
+            for mr in mem_results {
+                let id = mr.memory.meta_id.clone();
+                let source_db = mr.memory.source_db.clone();
+                let source_alias = mr.memory.source_alias.clone();
+                let rank = mr.rank;
+                let search_method = mr.search_method.clone();
+                let entity = serde_json::to_value(&mr.memory).unwrap_or(serde_json::Value::Null);
+                results.push(GlobalSearchResult {
+                    entity_kind: ENTITY_KIND_MEMORY.to_string(),
+                    rank,
+                    search_method,
+                    id,
+                    source_db,
+                    source_alias,
+                    entity,
+                });
+            }
+        }
+    }
+
+    // Sort by rank descending (FTS5 memory results have rank > 0)
+    results.sort_by(|a, b| b.rank.partial_cmp(&a.rank).unwrap_or(std::cmp::Ordering::Equal));
+
+    Ok(results)
 }
 
 // ============================================================
@@ -3367,5 +4111,371 @@ mod tests {
             "avg_importance should be 0.0 when there are no memories");
         // Verify it's not NaN or infinite
         assert!(stats.avg_importance.is_finite());
+    }
+
+    // =========================================================
+    // SEARCH_MEMORIES TESTS
+    // =========================================================
+
+    fn insert_memory_v2_with_content(
+        conn: &Connection,
+        id: &str,
+        project_id: Option<&str>,
+        name: &str,
+        content: &str,
+        memory_type: &str,
+        importance: f64,
+    ) {
+        conn.execute(
+            "INSERT INTO memories (id, project_id, name, content, memory_type, importance, tags, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, 1000)",
+            rusqlite::params![id, project_id, name, content, memory_type, importance],
+        )
+        .unwrap();
+    }
+
+    fn insert_memory_v1_with_content(
+        conn: &Connection,
+        id: &str,
+        project_id: Option<&str>,
+        name: &str,
+        content: &str,
+        importance: Option<i64>,
+    ) {
+        conn.execute(
+            "INSERT INTO memories (id, project_id, name, content, importance) VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![id, project_id, name, content, importance],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn search_memories_empty_query_returns_empty() {
+        let db = create_v2_db();
+        let pool = open_pool(&db);
+        let filters = MemorySearchFilters {
+            query: "nonexistent_xyz_abc".to_string(),
+            source_alias: None,
+            project_id: None,
+            limit: None,
+        };
+        let results = search_memories(&pool, &filters).unwrap();
+        assert!(results.is_empty());
+    }
+
+    #[test]
+    fn search_memories_like_matches_name() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_memory_v2_with_content(conn, "m1", None, "rust-patterns", "some content", "pattern", 0.8);
+            insert_memory_v2_with_content(conn, "m2", None, "python-tips", "other content", "general", 0.5);
+        });
+        let pool = open_pool(&db);
+        let filters = MemorySearchFilters {
+            query: "rust".to_string(),
+            source_alias: None,
+            project_id: None,
+            limit: None,
+        };
+        // LIKE fallback (no FTS5 table)
+        let results = search_memories(&pool, &filters).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].memory.id, "m1");
+        assert_eq!(results[0].search_method, "like");
+    }
+
+    #[test]
+    fn search_memories_like_matches_content() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_memory_v2_with_content(conn, "m1", None, "mem1", "contains the word architecture", "general", 0.7);
+            insert_memory_v2_with_content(conn, "m2", None, "mem2", "unrelated stuff here", "general", 0.5);
+        });
+        let pool = open_pool(&db);
+        let filters = MemorySearchFilters {
+            query: "architecture".to_string(),
+            source_alias: None,
+            project_id: None,
+            limit: None,
+        };
+        let results = search_memories(&pool, &filters).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].memory.id, "m1");
+        assert_eq!(results[0].search_method, "like");
+    }
+
+    #[test]
+    fn search_memories_v1_like_matches() {
+        let db = create_v1_db();
+        with_write_conn(&db, |conn| {
+            insert_memory_v1_with_content(conn, "m1", None, "patterns", "rust design patterns", Some(7));
+            insert_memory_v1_with_content(conn, "m2", None, "other", "unrelated content", Some(5));
+        });
+        let pool = open_pool(&db);
+        let filters = MemorySearchFilters {
+            query: "rust".to_string(),
+            source_alias: None,
+            project_id: None,
+            limit: None,
+        };
+        let results = search_memories(&pool, &filters).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].memory.id, "m1");
+        assert_eq!(results[0].search_method, "like");
+        assert_eq!(results[0].rank, 0.0);
+    }
+
+    #[test]
+    fn search_memories_v1_normalizes_importance() {
+        let db = create_v1_db();
+        with_write_conn(&db, |conn| {
+            insert_memory_v1_with_content(conn, "m1", None, "rust-memory", "rust content", Some(8));
+        });
+        let pool = open_pool(&db);
+        let filters = MemorySearchFilters {
+            query: "rust".to_string(),
+            source_alias: None,
+            project_id: None,
+            limit: None,
+        };
+        let results = search_memories(&pool, &filters).unwrap();
+        assert_eq!(results.len(), 1);
+        // 8 / 10.0 = 0.8
+        assert!((results[0].memory.importance - 0.8).abs() < f64::EPSILON);
+        assert!(!results[0].memory.is_legacy);
+    }
+
+    #[test]
+    fn search_memories_filter_by_project_id() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_memory_v2_with_content(conn, "m1", Some("proj-1"), "rust stuff", "rust content here", "pattern", 0.8);
+            insert_memory_v2_with_content(conn, "m2", Some("proj-2"), "rust stuff too", "more rust content", "pattern", 0.6);
+        });
+        let pool = open_pool(&db);
+        // Get the alias from pool to form composite id
+        let alias = pool.get_active_databases()[0].alias.clone();
+        let composite_pid = make_composite_id(&alias, "proj-1");
+        let filters = MemorySearchFilters {
+            query: "rust".to_string(),
+            source_alias: None,
+            project_id: Some(composite_pid),
+            limit: None,
+        };
+        let results = search_memories(&pool, &filters).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].memory.id, "m1");
+    }
+
+    #[test]
+    fn search_memories_limit_applied() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_memory_v2_with_content(conn, "m1", None, "rust one", "rust content 1", "general", 0.9);
+            insert_memory_v2_with_content(conn, "m2", None, "rust two", "rust content 2", "general", 0.8);
+            insert_memory_v2_with_content(conn, "m3", None, "rust three", "rust content 3", "general", 0.7);
+        });
+        let pool = open_pool(&db);
+        let filters = MemorySearchFilters {
+            query: "rust".to_string(),
+            source_alias: None,
+            project_id: None,
+            limit: Some(2),
+        };
+        let results = search_memories(&pool, &filters).unwrap();
+        assert_eq!(results.len(), 2);
+    }
+
+    #[test]
+    fn search_memories_filter_by_source_alias() {
+        let db1 = create_v2_db();
+        with_write_conn(&db1, |conn| {
+            insert_memory_v2_with_content(conn, "m1", None, "rust patterns", "rust content", "pattern", 0.8);
+        });
+        let pool = ConnectionPool::new();
+        let db1_conn = pool.open_database(db1.path()).unwrap();
+        let real_alias = db1_conn.alias.clone();
+
+        // Filter with the real alias — should return m1
+        let filters_real = MemorySearchFilters {
+            query: "rust".to_string(),
+            source_alias: Some(real_alias.clone()),
+            project_id: None,
+            limit: None,
+        };
+        let results_real = search_memories(&pool, &filters_real).unwrap();
+        assert_eq!(results_real.len(), 1, "Expected 1 result with correct alias");
+        assert_eq!(results_real[0].memory.id, "m1");
+
+        // Filter with a non-existent alias — should return nothing
+        let filters_none = MemorySearchFilters {
+            query: "rust".to_string(),
+            source_alias: Some("definitely-nonexistent-alias-xyz".to_string()),
+            project_id: None,
+            limit: None,
+        };
+        let results_none = search_memories(&pool, &filters_none).unwrap();
+        assert!(results_none.is_empty(), "Expected no results with non-existent alias");
+    }
+
+    #[test]
+    fn search_memories_like_rank_is_zero() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_memory_v2_with_content(conn, "m1", None, "rust memory", "rust content", "general", 0.5);
+        });
+        let pool = open_pool(&db);
+        let filters = MemorySearchFilters {
+            query: "rust".to_string(),
+            source_alias: None,
+            project_id: None,
+            limit: None,
+        };
+        let results = search_memories(&pool, &filters).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].rank, 0.0);
+    }
+
+    #[test]
+    fn search_memories_mixed_v1_v2_pool() {
+        let v1_db = create_v1_db();
+        let v2_db = create_v2_db();
+        with_write_conn(&v1_db, |conn| {
+            insert_memory_v1_with_content(conn, "m1", None, "v1 rust memory", "v1 rust content", Some(5));
+        });
+        with_write_conn(&v2_db, |conn| {
+            insert_memory_v2_with_content(conn, "m2", None, "v2 rust memory", "v2 rust content", "pattern", 0.8);
+        });
+        let pool = ConnectionPool::new();
+        pool.open_database(v1_db.path()).unwrap();
+        pool.open_database(v2_db.path()).unwrap();
+
+        let filters = MemorySearchFilters {
+            query: "rust".to_string(),
+            source_alias: None,
+            project_id: None,
+            limit: None,
+        };
+        let results = search_memories(&pool, &filters).unwrap();
+        assert_eq!(results.len(), 2);
+
+        let ids: Vec<&str> = results.iter().map(|r| r.memory.id.as_str()).collect();
+        assert!(ids.contains(&"m1"), "m1 not found in results");
+        assert!(ids.contains(&"m2"), "m2 not found in results");
+    }
+
+    #[test]
+    fn search_memories_fts5_path() {
+        // Create a V2 DB with an FTS5 virtual table
+        // Must include projects + memory_associations for V2 schema detection
+        let f = tempfile::NamedTempFile::new().unwrap();
+        let conn = Connection::open(f.path()).unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE projects (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                project_type TEXT NOT NULL DEFAULT 'rust',
+                workspace_path TEXT,
+                depends_on TEXT,
+                ready_threshold INTEGER NOT NULL DEFAULT 2,
+                created_at INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE memory_associations (
+                id TEXT PRIMARY KEY,
+                source_id TEXT NOT NULL,
+                target_id TEXT NOT NULL,
+                relation TEXT NOT NULL DEFAULT 'related_to',
+                created_at INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE memories (
+                id TEXT PRIMARY KEY,
+                project_id TEXT,
+                name TEXT NOT NULL,
+                content TEXT NOT NULL DEFAULT '',
+                tags TEXT,
+                memory_type TEXT NOT NULL DEFAULT 'general',
+                importance REAL NOT NULL DEFAULT 0.5,
+                access_count INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL DEFAULT 0,
+                last_accessed_at INTEGER
+            );
+            CREATE VIRTUAL TABLE memory_fts USING fts5(name, content, content=memories, content_rowid=rowid);
+            ",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO memories (id, project_id, name, content, memory_type, importance, created_at) VALUES ('m1', NULL, 'rust patterns', 'architectural decisions for rust', 'pattern', 0.9, 1000)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO memory_fts(rowid, name, content) SELECT rowid, name, content FROM memories",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let pool = ConnectionPool::new();
+        pool.open_database(f.path()).unwrap();
+
+        let filters = MemorySearchFilters {
+            query: "rust".to_string(),
+            source_alias: None,
+            project_id: None,
+            limit: None,
+        };
+        let results = search_memories(&pool, &filters).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].memory.id, "m1");
+        assert_eq!(results[0].search_method, "fts5");
+        assert!(results[0].rank > 0.0, "FTS5 rank should be > 0, got {}", results[0].rank);
+    }
+
+    #[test]
+    fn search_memories_fts5_fallback_on_error() {
+        // V2 DB without FTS5 table — should fall back to LIKE
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_memory_v2_with_content(conn, "m1", None, "rust stuff", "rust content here", "general", 0.7);
+        });
+        let pool = open_pool(&db);
+        let filters = MemorySearchFilters {
+            query: "rust".to_string(),
+            source_alias: None,
+            project_id: None,
+            limit: None,
+        };
+        let results = search_memories(&pool, &filters).unwrap();
+        // Should still find results via LIKE fallback
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].search_method, "like");
+    }
+
+    #[test]
+    fn search_memories_result_serialization_flatten() {
+        // Verify serde flatten works: _rank and _searchMethod appear at top level
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_memory_v2_with_content(conn, "m1", None, "rust memory", "rust content", "general", 0.5);
+        });
+        let pool = open_pool(&db);
+        let filters = MemorySearchFilters {
+            query: "rust".to_string(),
+            source_alias: None,
+            project_id: None,
+            limit: None,
+        };
+        let results = search_memories(&pool, &filters).unwrap();
+        assert_eq!(results.len(), 1);
+
+        let json = serde_json::to_string(&results[0]).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+
+        // _rank and _searchMethod should be at the top level (flattened)
+        assert!(v.get("_rank").is_some(), "_rank key missing from serialized output");
+        assert!(v.get("_searchMethod").is_some(), "_searchMethod key missing");
+        // Memory fields should also be at top level due to flatten
+        assert!(v.get("id").is_some(), "id key missing from flattened output");
+        assert!(v.get("name").is_some(), "name key missing from flattened output");
     }
 }
