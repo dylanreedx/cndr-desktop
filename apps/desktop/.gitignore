@@ -1,0 +1,7 @@
+.svelte-kit/
+build/
+src-tauri/target/
+node_modules/
+.env
+.env.local
+.env.*.local
