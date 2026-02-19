@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 // ENUMS
 // ===================
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionStatus {
     Pending,
@@ -636,6 +636,65 @@ pub fn parse_composite_id(composite_id: &str) -> Option<(&str, &str)> {
 /// Create a composite ID from an alias and a raw entity ID.
 pub fn make_composite_id(alias: &str, id: &str) -> String {
     format!("{alias}:{id}")
+}
+
+// ============================================================
+// EFFECTIVE STATUS LOGIC
+// ============================================================
+
+/// Sessions inactive for more than 2 days are treated as completed.
+pub const SESSION_COMPLETE_AFTER_SECS: i64 = 2 * 24 * 3600;
+
+/// Projects inactive for more than 7 days are treated as completed.
+pub const PROJECT_COMPLETE_AFTER_SECS: i64 = 7 * 24 * 3600;
+
+/// Last activity timestamp for a session (for staleness checks).
+/// Uses completed_at if set, else started_at.
+fn session_last_activity(session: &Session) -> Option<i64> {
+    session.completed_at.or(session.started_at)
+}
+
+/// Effective session status for display: treat stale sessions as completed.
+/// A session is effectively "completed" if its status is already Completed,
+/// or if its last activity was more than 2 days ago.
+pub fn get_effective_session_status(session: &Session, now_sec: i64) -> SessionStatus {
+    if session.status == SessionStatus::Completed {
+        return SessionStatus::Completed;
+    }
+    if let Some(last) = session_last_activity(session)
+        && now_sec - last >= SESSION_COMPLETE_AFTER_SECS
+    {
+        return SessionStatus::Completed;
+    }
+    session.status.clone()
+}
+
+/// Latest activity timestamp for a project from its sessions and features.
+fn project_last_activity(sessions: &[Session], features: &[Feature]) -> i64 {
+    let mut latest: i64 = 0;
+    for s in sessions {
+        let t = session_last_activity(s).unwrap_or(0);
+        if t > latest {
+            latest = t;
+        }
+    }
+    for f in features {
+        let t = f.updated_at.unwrap_or(0);
+        if t > latest {
+            latest = t;
+        }
+    }
+    latest
+}
+
+/// True if the project's last activity (sessions + features) is older than 7 days.
+pub fn is_project_effectively_complete(
+    sessions: &[Session],
+    features: &[Feature],
+    now_sec: i64,
+) -> bool {
+    let last = project_last_activity(sessions, features);
+    last > 0 && now_sec - last >= PROJECT_COMPLETE_AFTER_SECS
 }
 
 // ===================
@@ -1521,5 +1580,89 @@ mod tests {
         let id = "abc-123-def";
         let composite = make_composite_id(alias, id);
         assert_eq!(parse_composite_id(&composite), Some((alias, id)));
+    }
+
+    // Helper to create a minimal Session for testing
+    fn make_test_session(status: SessionStatus, started_at: Option<i64>, completed_at: Option<i64>) -> Session {
+        Session {
+            id: "s1".to_string(),
+            project_id: "p1".to_string(),
+            session_number: 1,
+            status,
+            is_initializer: 0,
+            started_at,
+            completed_at,
+            progress_notes: None,
+        }
+    }
+
+    fn make_test_feature(updated_at: Option<i64>) -> Feature {
+        Feature {
+            id: "f1".to_string(),
+            project_id: "p1".to_string(),
+            category: "test".to_string(),
+            phase: 1,
+            description: "test".to_string(),
+            steps: None,
+            depends_on: None,
+            status: FeatureStatus::Pending,
+            priority: 0,
+            attempt_count: 0,
+            last_error: None,
+            updated_at,
+            session_id: None,
+            commit_hash: None,
+            archive_reason: None,
+        }
+    }
+
+    #[test]
+    fn effective_status_already_completed() {
+        let s = make_test_session(SessionStatus::Completed, Some(1000), Some(2000));
+        assert_eq!(get_effective_session_status(&s, 999_999_999), SessionStatus::Completed);
+    }
+
+    #[test]
+    fn effective_status_active_recent() {
+        let now = 1_000_000;
+        let s = make_test_session(SessionStatus::Active, Some(now - 1000), None);
+        assert_eq!(get_effective_session_status(&s, now), SessionStatus::Active);
+    }
+
+    #[test]
+    fn effective_status_active_stale() {
+        let now = 1_000_000;
+        let started = now - SESSION_COMPLETE_AFTER_SECS - 1;
+        let s = make_test_session(SessionStatus::Active, Some(started), None);
+        assert_eq!(get_effective_session_status(&s, now), SessionStatus::Completed);
+    }
+
+    #[test]
+    fn effective_status_pending_no_timestamps() {
+        let s = make_test_session(SessionStatus::Pending, None, None);
+        assert_eq!(get_effective_session_status(&s, 1_000_000), SessionStatus::Pending);
+    }
+
+    #[test]
+    fn project_not_complete_recent_activity() {
+        let now = 1_000_000;
+        let sessions = vec![make_test_session(SessionStatus::Active, Some(now - 1000), None)];
+        let features = vec![make_test_feature(Some(now - 500))];
+        assert!(!is_project_effectively_complete(&sessions, &features, now));
+    }
+
+    #[test]
+    fn project_complete_stale_activity() {
+        let now = 1_000_000;
+        let old = now - PROJECT_COMPLETE_AFTER_SECS - 1;
+        let sessions = vec![make_test_session(SessionStatus::Completed, Some(old), Some(old))];
+        let features = vec![make_test_feature(Some(old))];
+        assert!(is_project_effectively_complete(&sessions, &features, now));
+    }
+
+    #[test]
+    fn project_not_complete_no_data() {
+        let now = 1_000_000;
+        assert!(!is_project_effectively_complete(&[], &[], now));
     }
 }
