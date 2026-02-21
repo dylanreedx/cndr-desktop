@@ -403,6 +403,7 @@ fn rescan_databases(state: State<'_, AppState>) -> Result<Vec<DatabaseConnection
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             // Load or create the application config.
             let config_mgr = ConfigManager::new().map_err(|e| format!("config error: {e}"))?;

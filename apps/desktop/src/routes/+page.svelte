@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { createStatsQuery } from '$lib/query/hooks.js';
+  import { goto } from '$app/navigation';
+  import { createStatsQuery, createConfigQuery } from '$lib/query/hooks.js';
   import {
     Card,
     CardContent,
@@ -9,6 +10,13 @@
   import { Badge } from '$lib/components/ui/badge/index.js';
 
   const statsQuery = createStatsQuery();
+  const configQuery = createConfigQuery();
+
+  $effect(() => {
+    if (configQuery.isSuccess && configQuery.data?.scanPaths?.length === 0) {
+      goto('/setup');
+    }
+  });
 
   // Badge variant mapping for feature statuses
   function featureStatusVariant(

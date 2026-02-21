@@ -14,6 +14,7 @@
     "@lucide/svelte": "^0.563.1",
     "@tanstack/svelte-query": "^6.0.18",
     "@tauri-apps/api": "^2.0.0",
+    "@tauri-apps/plugin-dialog": "^2.2.0",
     "@xyflow/svelte": "^1.5.0",
     "class-variance-authority": "^0.7.1",
     "d3-force": "^3.0.0",
