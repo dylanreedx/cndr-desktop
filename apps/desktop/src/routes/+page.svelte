@@ -1,37 +1,169 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { createStatsQuery } from '$lib/query/hooks.js';
+  import {
+    Card,
+    CardContent,
+    CardHeader,
+    CardTitle,
+  } from '$lib/components/ui/card/index.js';
+  import { Badge } from '$lib/components/ui/badge/index.js';
 
-  let ready = $state(false);
+  const statsQuery = createStatsQuery();
 
-  onMount(() => {
-    ready = true;
-  });
+  // Badge variant mapping for feature statuses
+  function featureStatusVariant(
+    status: string
+  ): 'default' | 'secondary' | 'destructive' | 'outline' {
+    switch (status) {
+      case 'passed':
+        return 'default';
+      case 'failed':
+      case 'blocked':
+        return 'destructive';
+      case 'in_progress':
+        return 'secondary';
+      case 'archived':
+        return 'outline';
+      default:
+        return 'outline';
+    }
+  }
 </script>
 
-<main>
-  {#if ready}
-    <h1>Conductor Desktop</h1>
-    <p>Tauri v2 + SvelteKit 5 is running.</p>
-  {/if}
+<main class="min-h-screen bg-background p-6">
+  <div class="mx-auto max-w-5xl">
+    <h1 class="mb-6 text-2xl font-semibold tracking-tight">Conductor Dashboard</h1>
+
+    {#if statsQuery.isPending}
+      <p class="text-muted-foreground">Loading stats...</p>
+    {:else if statsQuery.isError}
+      <p class="text-destructive">Error loading stats: {statsQuery.error}</p>
+    {:else if statsQuery.data}
+      {@const stats = statsQuery.data}
+      <div class="grid gap-4">
+
+        <!-- Summary row -->
+        <div class="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-6">
+          <Card>
+            <CardHeader>
+              <CardTitle class="text-sm font-medium text-muted-foreground">Projects</CardTitle>
+            </CardHeader>
+            <CardContent>
+              <p class="text-2xl font-bold">{stats.totalProjects}</p>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle class="text-sm font-medium text-muted-foreground">Features</CardTitle>
+            </CardHeader>
+            <CardContent>
+              <p class="text-2xl font-bold">{stats.totalFeatures}</p>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle class="text-sm font-medium text-muted-foreground">Sessions</CardTitle>
+            </CardHeader>
+            <CardContent>
+              <p class="text-2xl font-bold">{stats.totalSessions}</p>
+              {#if stats.activeSessions > 0}
+                <p class="text-xs text-muted-foreground">{stats.activeSessions} active</p>
+              {/if}
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle class="text-sm font-medium text-muted-foreground">Memories</CardTitle>
+            </CardHeader>
+            <CardContent>
+              <p class="text-2xl font-bold">{stats.totalMemories}</p>
+              {#if stats.totalMemories > 0}
+                <p class="text-xs text-muted-foreground">
+                  avg {stats.avgImportance.toFixed(2)} importance
+                </p>
+              {/if}
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle class="text-sm font-medium text-muted-foreground">Associations</CardTitle>
+            </CardHeader>
+            <CardContent>
+              <p class="text-2xl font-bold">{stats.totalAssociations}</p>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle class="text-sm font-medium text-muted-foreground">Unresolved Issues</CardTitle>
+            </CardHeader>
+            <CardContent>
+              <p class="text-2xl font-bold">{stats.unresolvedIssues}</p>
+            </CardContent>
+          </Card>
+        </div>
+
+        <!-- Features by status + Memories by type + DB count row -->
+        <div class="grid grid-cols-1 gap-4 md:grid-cols-3">
+          <!-- Features by Status -->
+          <Card>
+            <CardHeader>
+              <CardTitle class="text-sm font-medium">Features by Status</CardTitle>
+            </CardHeader>
+            <CardContent>
+              {#if Object.keys(stats.featuresByStatus).length === 0}
+                <p class="text-sm text-muted-foreground">No features</p>
+              {:else}
+                <div class="flex flex-wrap gap-2">
+                  {#each Object.entries(stats.featuresByStatus) as [status, count]}
+                    <div class="flex items-center gap-1">
+                      <Badge variant={featureStatusVariant(status)}>{status}</Badge>
+                      <span class="text-sm font-medium">{count}</span>
+                    </div>
+                  {/each}
+                </div>
+              {/if}
+            </CardContent>
+          </Card>
+
+          <!-- Memories by Type -->
+          <Card>
+            <CardHeader>
+              <CardTitle class="text-sm font-medium">Memories by Type</CardTitle>
+            </CardHeader>
+            <CardContent>
+              {#if Object.keys(stats.memoriesByType).length === 0}
+                <p class="text-sm text-muted-foreground">No memories</p>
+              {:else}
+                <div class="flex flex-wrap gap-2">
+                  {#each Object.entries(stats.memoriesByType) as [type, count]}
+                    <div class="flex items-center gap-1">
+                      <Badge variant="secondary">{type}</Badge>
+                      <span class="text-sm font-medium">{count}</span>
+                    </div>
+                  {/each}
+                </div>
+              {/if}
+            </CardContent>
+          </Card>
+
+          <!-- Database Count -->
+          <Card>
+            <CardHeader>
+              <CardTitle class="text-sm font-medium">Databases</CardTitle>
+            </CardHeader>
+            <CardContent>
+              <p class="text-2xl font-bold">{stats.databaseCount}</p>
+              <p class="text-xs text-muted-foreground">connected</p>
+            </CardContent>
+          </Card>
+        </div>
+
+      </div>
+    {/if}
+  </div>
 </main>
-
-<style>
-  main {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    height: 100vh;
-    font-family: system-ui, sans-serif;
-  }
-
-  h1 {
-    font-size: 2rem;
-    font-weight: 600;
-    margin-bottom: 0.5rem;
-  }
-
-  p {
-    color: #666;
-  }
-</style>
