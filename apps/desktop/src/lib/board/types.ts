@@ -1,4 +1,12 @@
-import type { FeatureStatus, AggregatedFeature } from '$lib/backend/types.js';
+import type {
+  FeatureStatus,
+  AggregatedFeature,
+  AggregatedSession,
+  AggregatedCommit,
+  AggregatedHandoff,
+  AggregatedFeatureError,
+  AggregatedQualityReflection,
+} from '$lib/backend/types.js';
 
 export interface BoardCard {
   id: string;
@@ -27,3 +35,26 @@ export const BOARD_COLUMN_TITLES: Record<FeatureStatus, string> = {
   blocked: 'Blocked',
   archived: 'Archived'
 };
+
+// ===================
+// Timeline types
+// ===================
+
+export type TimelineViewMode = 'list' | 'board';
+
+export interface TimelineFilterState {
+  selectedProject: string;
+}
+
+export interface SessionBlock {
+  session: AggregatedSession;
+  features: AggregatedFeature[];
+  commits: AggregatedCommit[];
+  handoffs: AggregatedHandoff[];
+  errors: AggregatedFeatureError[];
+  qualityReflections: AggregatedQualityReflection[];
+  errorCount: number;
+  commitCount: number;
+  hasHandoff: boolean;
+  durationMs: number | null;
+}
