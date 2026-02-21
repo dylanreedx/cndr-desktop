@@ -1806,4 +1806,428 @@ mod tests {
         let now = 1_000_000;
         assert!(!is_project_effectively_complete(&[], &[], now));
     }
+
+    // ---- ActivityItem ----
+
+    fn make_aggregated_commit(ts: i64, meta_id: &str) -> AggregatedCommit {
+        AggregatedCommit {
+            id: meta_id.to_string(),
+            feature_id: "f1".to_string(),
+            session_id: "s1".to_string(),
+            commit_hash: "abc".to_string(),
+            message: None,
+            files_changed: None,
+            created_at: ts,
+            meta_id: meta_id.to_string(),
+            source_db: "db.sqlite".to_string(),
+            source_alias: "local".to_string(),
+            agg_feature_id: "local:f1".to_string(),
+            agg_session_id: "local:s1".to_string(),
+        }
+    }
+
+    fn make_aggregated_handoff(ts: i64, meta_id: &str) -> AggregatedHandoff {
+        AggregatedHandoff {
+            id: meta_id.to_string(),
+            project_id: "p1".to_string(),
+            session_id: "s1".to_string(),
+            current_task: None,
+            next_steps: None,
+            blockers: None,
+            files_modified: None,
+            git_commit: None,
+            created_at: ts,
+            meta_id: meta_id.to_string(),
+            source_db: "db.sqlite".to_string(),
+            source_alias: "local".to_string(),
+            agg_project_id: "local:p1".to_string(),
+            agg_session_id: "local:s1".to_string(),
+        }
+    }
+
+    fn make_aggregated_feature_error(ts: i64, meta_id: &str) -> AggregatedFeatureError {
+        AggregatedFeatureError {
+            id: meta_id.to_string(),
+            feature_id: "f1".to_string(),
+            session_id: "s1".to_string(),
+            error: "err".to_string(),
+            error_type: ErrorType::Other,
+            stack_trace: None,
+            attempt_number: 1,
+            created_at: ts,
+            meta_id: meta_id.to_string(),
+            source_db: "db.sqlite".to_string(),
+            source_alias: "local".to_string(),
+            agg_feature_id: "local:f1".to_string(),
+            agg_session_id: "local:s1".to_string(),
+        }
+    }
+
+    fn make_aggregated_quality_reflection(ts: i64, meta_id: &str) -> AggregatedQualityReflection {
+        AggregatedQualityReflection {
+            id: meta_id.to_string(),
+            project_id: "p1".to_string(),
+            feature_id: None,
+            session_id: None,
+            handoff_id: None,
+            reflection_type: ReflectionType::FeatureComplete,
+            shortcuts_taken: None,
+            tests_skipped: None,
+            tests_removed: None,
+            known_limitations: None,
+            deferred_work: None,
+            technical_debt: None,
+            resolved: 0,
+            resolved_at: None,
+            resolved_notes: None,
+            created_at: ts,
+            meta_id: meta_id.to_string(),
+            source_db: "db.sqlite".to_string(),
+            source_alias: "local".to_string(),
+            agg_project_id: "local:p1".to_string(),
+            agg_feature_id: None,
+            agg_session_id: None,
+        }
+    }
+
+    fn make_aggregated_session(started_at: Option<i64>, meta_id: &str) -> AggregatedSession {
+        AggregatedSession {
+            id: meta_id.to_string(),
+            project_id: "p1".to_string(),
+            session_number: 1,
+            status: SessionStatus::Active,
+            is_initializer: 0,
+            started_at,
+            completed_at: None,
+            progress_notes: None,
+            meta_id: meta_id.to_string(),
+            source_db: "db.sqlite".to_string(),
+            source_alias: "local".to_string(),
+            agg_project_id: "local:p1".to_string(),
+            display_status: None,
+        }
+    }
+
+    fn make_aggregated_feature(updated_at: Option<i64>, meta_id: &str) -> AggregatedFeature {
+        AggregatedFeature {
+            id: meta_id.to_string(),
+            project_id: "p1".to_string(),
+            category: "general".to_string(),
+            phase: 1,
+            description: "test".to_string(),
+            steps: None,
+            depends_on: None,
+            status: FeatureStatus::Pending,
+            priority: 0,
+            attempt_count: 0,
+            last_error: None,
+            updated_at,
+            session_id: None,
+            commit_hash: None,
+            archive_reason: None,
+            meta_id: meta_id.to_string(),
+            source_db: "db.sqlite".to_string(),
+            source_alias: "local".to_string(),
+            agg_project_id: "local:p1".to_string(),
+        }
+    }
+
+    #[test]
+    fn activity_item_timestamp_commit() {
+        let item = ActivityItem::Commit(make_aggregated_commit(1000, "local:c1"));
+        assert_eq!(item.activity_timestamp(), 1000);
+    }
+
+    #[test]
+    fn activity_item_timestamp_handoff() {
+        let item = ActivityItem::Handoff(make_aggregated_handoff(2000, "local:h1"));
+        assert_eq!(item.activity_timestamp(), 2000);
+    }
+
+    #[test]
+    fn activity_item_timestamp_feature_error() {
+        let item = ActivityItem::FeatureError(make_aggregated_feature_error(3000, "local:e1"));
+        assert_eq!(item.activity_timestamp(), 3000);
+    }
+
+    #[test]
+    fn activity_item_timestamp_quality_reflection() {
+        let item = ActivityItem::QualityReflection(make_aggregated_quality_reflection(4000, "local:qr1"));
+        assert_eq!(item.activity_timestamp(), 4000);
+    }
+
+    #[test]
+    fn activity_item_timestamp_session_with_started_at() {
+        let item = ActivityItem::Session(make_aggregated_session(Some(5000), "local:s1"));
+        assert_eq!(item.activity_timestamp(), 5000);
+    }
+
+    #[test]
+    fn activity_item_timestamp_session_no_started_at_returns_zero() {
+        let item = ActivityItem::Session(make_aggregated_session(None, "local:s1"));
+        assert_eq!(item.activity_timestamp(), 0);
+    }
+
+    #[test]
+    fn activity_item_timestamp_feature_with_updated_at() {
+        let item = ActivityItem::Feature(make_aggregated_feature(Some(6000), "local:f1"));
+        assert_eq!(item.activity_timestamp(), 6000);
+    }
+
+    #[test]
+    fn activity_item_timestamp_feature_no_updated_at_returns_zero() {
+        let item = ActivityItem::Feature(make_aggregated_feature(None, "local:f1"));
+        assert_eq!(item.activity_timestamp(), 0);
+    }
+
+    #[test]
+    fn activity_item_meta_id_commit() {
+        let item = ActivityItem::Commit(make_aggregated_commit(1000, "local:c-uuid"));
+        assert_eq!(item.activity_meta_id(), "local:c-uuid");
+    }
+
+    #[test]
+    fn activity_item_meta_id_handoff() {
+        let item = ActivityItem::Handoff(make_aggregated_handoff(2000, "local:h-uuid"));
+        assert_eq!(item.activity_meta_id(), "local:h-uuid");
+    }
+
+    #[test]
+    fn activity_item_meta_id_feature_error() {
+        let item = ActivityItem::FeatureError(make_aggregated_feature_error(3000, "local:e-uuid"));
+        assert_eq!(item.activity_meta_id(), "local:e-uuid");
+    }
+
+    #[test]
+    fn activity_item_meta_id_quality_reflection() {
+        let item = ActivityItem::QualityReflection(make_aggregated_quality_reflection(4000, "local:qr-uuid"));
+        assert_eq!(item.activity_meta_id(), "local:qr-uuid");
+    }
+
+    #[test]
+    fn activity_item_meta_id_session() {
+        let item = ActivityItem::Session(make_aggregated_session(Some(100), "local:s-uuid"));
+        assert_eq!(item.activity_meta_id(), "local:s-uuid");
+    }
+
+    #[test]
+    fn activity_item_meta_id_feature() {
+        let item = ActivityItem::Feature(make_aggregated_feature(Some(100), "local:f-uuid"));
+        assert_eq!(item.activity_meta_id(), "local:f-uuid");
+    }
+
+    // ---- ActivityItem serde tag ----
+
+    #[test]
+    fn activity_item_commit_serializes_with_kind_tag() {
+        let item = ActivityItem::Commit(make_aggregated_commit(1000, "local:c1"));
+        let json = serde_json::to_string(&item).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["_kind"], "commit", "Expected _kind=commit, got: {json}");
+    }
+
+    #[test]
+    fn activity_item_handoff_serializes_with_kind_tag() {
+        let item = ActivityItem::Handoff(make_aggregated_handoff(2000, "local:h1"));
+        let json = serde_json::to_string(&item).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["_kind"], "handoff");
+    }
+
+    #[test]
+    fn activity_item_feature_error_serializes_with_kind_tag() {
+        let item = ActivityItem::FeatureError(make_aggregated_feature_error(3000, "local:e1"));
+        let json = serde_json::to_string(&item).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["_kind"], "feature_error");
+    }
+
+    #[test]
+    fn activity_item_quality_reflection_serializes_with_kind_tag() {
+        let item = ActivityItem::QualityReflection(make_aggregated_quality_reflection(4000, "local:qr1"));
+        let json = serde_json::to_string(&item).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["_kind"], "quality_reflection");
+    }
+
+    #[test]
+    fn activity_item_session_serializes_with_kind_tag() {
+        let item = ActivityItem::Session(make_aggregated_session(Some(5000), "local:s1"));
+        let json = serde_json::to_string(&item).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["_kind"], "session");
+    }
+
+    #[test]
+    fn activity_item_feature_serializes_with_kind_tag() {
+        let item = ActivityItem::Feature(make_aggregated_feature(Some(6000), "local:f1"));
+        let json = serde_json::to_string(&item).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["_kind"], "feature");
+    }
+
+    #[test]
+    fn activity_item_roundtrip_deserialization() {
+        let item = ActivityItem::Commit(make_aggregated_commit(9999, "local:c1"));
+        let json = serde_json::to_string(&item).unwrap();
+        let restored: ActivityItem = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.activity_timestamp(), 9999);
+        assert_eq!(restored.activity_meta_id(), "local:c1");
+        assert!(matches!(restored, ActivityItem::Commit(_)));
+    }
+
+    // ---- encode/decode_activity_cursor ----
+
+    #[test]
+    fn encode_activity_cursor_format() {
+        let c = encode_activity_cursor(12345, "alias:some-uuid");
+        assert_eq!(c, "12345:alias:some-uuid");
+    }
+
+    #[test]
+    fn decode_activity_cursor_valid() {
+        let c = "12345:alias:some-uuid";
+        let result = decode_activity_cursor(c);
+        assert_eq!(result, Some((12345, "alias:some-uuid".to_string())));
+    }
+
+    #[test]
+    fn encode_decode_cursor_roundtrip() {
+        let ts = 1_700_000_000;
+        let meta_id = "work:uuid-abc-123";
+        let encoded = encode_activity_cursor(ts, meta_id);
+        let decoded = decode_activity_cursor(&encoded).unwrap();
+        assert_eq!(decoded.0, ts);
+        assert_eq!(decoded.1, meta_id);
+    }
+
+    #[test]
+    fn decode_activity_cursor_zero_timestamp() {
+        let c = "0:alias:id";
+        let result = decode_activity_cursor(c);
+        assert_eq!(result, Some((0, "alias:id".to_string())));
+    }
+
+    #[test]
+    fn decode_activity_cursor_negative_timestamp() {
+        // Negative timestamps are valid i64 values
+        let c = "-1000:alias:id";
+        let result = decode_activity_cursor(c);
+        assert_eq!(result, Some((-1000, "alias:id".to_string())));
+    }
+
+    #[test]
+    fn decode_activity_cursor_malformed_no_colon() {
+        assert_eq!(decode_activity_cursor("nocolon"), None);
+    }
+
+    #[test]
+    fn decode_activity_cursor_malformed_non_numeric_ts() {
+        assert_eq!(decode_activity_cursor("notanumber:alias:id"), None);
+    }
+
+    #[test]
+    fn decode_activity_cursor_empty_string() {
+        assert_eq!(decode_activity_cursor(""), None);
+    }
+
+    // ---- ActivityFeedFilters serde ----
+
+    #[test]
+    fn activity_feed_filters_default_all_none() {
+        let f = ActivityFeedFilters::default();
+        assert!(f.source_alias.is_none());
+        assert!(f.project_id.is_none());
+        assert!(f.entity_kinds.is_none());
+        assert!(f.limit.is_none());
+        assert!(f.cursor.is_none());
+    }
+
+    #[test]
+    fn activity_feed_filters_serializes_camel_case() {
+        let f = ActivityFeedFilters {
+            source_alias: Some("local".to_string()),
+            project_id: Some("local:proj-1".to_string()),
+            entity_kinds: Some(vec!["commit".to_string(), "handoff".to_string()]),
+            limit: Some(10),
+            cursor: Some("1000:alias:id".to_string()),
+        };
+        let json = serde_json::to_string(&f).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(v.get("sourceAlias").is_some(), "sourceAlias missing");
+        assert!(v.get("projectId").is_some(), "projectId missing");
+        assert!(v.get("entityKinds").is_some(), "entityKinds missing");
+        assert_eq!(v["sourceAlias"], "local");
+        assert_eq!(v["limit"], 10);
+        let kinds = v["entityKinds"].as_array().unwrap();
+        assert_eq!(kinds.len(), 2);
+    }
+
+    #[test]
+    fn activity_feed_filters_roundtrip() {
+        let f = ActivityFeedFilters {
+            source_alias: None,
+            project_id: Some("work:proj-abc".to_string()),
+            entity_kinds: Some(vec!["feature".to_string()]),
+            limit: Some(50),
+            cursor: Some("99999:work:some-id".to_string()),
+        };
+        let json = serde_json::to_string(&f).unwrap();
+        let restored: ActivityFeedFilters = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.project_id, Some("work:proj-abc".to_string()));
+        assert_eq!(restored.limit, Some(50));
+        assert_eq!(restored.cursor, Some("99999:work:some-id".to_string()));
+        assert_eq!(restored.entity_kinds, Some(vec!["feature".to_string()]));
+    }
+
+    // ---- ActivityFeedPage serde ----
+
+    #[test]
+    fn activity_feed_page_serializes_camel_case() {
+        let page = ActivityFeedPage {
+            items: vec![],
+            next_cursor: Some("1000:alias:id".to_string()),
+            has_more: true,
+        };
+        let json = serde_json::to_string(&page).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(v.get("nextCursor").is_some(), "nextCursor key missing");
+        assert!(v.get("hasMore").is_some(), "hasMore key missing");
+        assert!(v.get("items").is_some(), "items key missing");
+        assert_eq!(v["hasMore"], true);
+        assert_eq!(v["nextCursor"], "1000:alias:id");
+    }
+
+    #[test]
+    fn activity_feed_page_no_more_pages() {
+        let page = ActivityFeedPage {
+            items: vec![
+                ActivityItem::Commit(make_aggregated_commit(1000, "local:c1")),
+            ],
+            next_cursor: None,
+            has_more: false,
+        };
+        let json = serde_json::to_string(&page).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["hasMore"], false);
+        assert!(v["nextCursor"].is_null());
+        assert_eq!(v["items"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn activity_feed_page_items_contain_kind_tag() {
+        let page = ActivityFeedPage {
+            items: vec![
+                ActivityItem::Commit(make_aggregated_commit(1000, "local:c1")),
+                ActivityItem::Handoff(make_aggregated_handoff(900, "local:h1")),
+            ],
+            next_cursor: None,
+            has_more: false,
+        };
+        let json = serde_json::to_string(&page).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let items = v["items"].as_array().unwrap();
+        assert_eq!(items[0]["_kind"], "commit");
+        assert_eq!(items[1]["_kind"], "handoff");
+    }
 }

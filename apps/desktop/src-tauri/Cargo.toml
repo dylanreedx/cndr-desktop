@@ -23,6 +23,11 @@ tauri-build = { workspace = true }
 tauri = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+conductor-cache = { path = "../../../crates/conductor-cache" }
+conductor-config = { path = "../../../crates/conductor-config" }
+conductor-core = { path = "../../../crates/conductor-core" }
+conductor-db = { path = "../../../crates/conductor-db" }
+conductor-watcher = { path = "../../../crates/conductor-watcher" }
 
 [lints]
 workspace = true

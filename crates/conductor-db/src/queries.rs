@@ -6053,4 +6053,874 @@ mod tests {
         let results = search_global(&pool, &filters).unwrap();
         assert_eq!(results.len(), 1, "Error should be found by stack_trace match");
     }
+
+    // =========================================================
+    // QUERY_ACTIVITY_FEED TESTS
+    // =========================================================
+
+    // ---- Helpers specific to activity feed ----
+
+    /// Insert a commit with a specific created_at timestamp
+    fn insert_commit_with_ts(conn: &Connection, id: &str, feature_id: &str, session_id: &str, hash: &str, ts: i64) {
+        conn.execute(
+            "INSERT INTO commits (id, feature_id, session_id, commit_hash, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![id, feature_id, session_id, hash, ts],
+        ).unwrap();
+    }
+
+    /// Insert a handoff with a specific created_at timestamp
+    fn insert_handoff_with_ts(conn: &Connection, id: &str, project_id: &str, session_id: &str, ts: i64) {
+        conn.execute(
+            "INSERT INTO handoffs (id, project_id, session_id, created_at) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![id, project_id, session_id, ts],
+        ).unwrap();
+    }
+
+    /// Insert a feature_error with a specific created_at timestamp
+    fn insert_feature_error_with_ts(conn: &Connection, id: &str, feature_id: &str, session_id: &str, ts: i64) {
+        conn.execute(
+            "INSERT INTO feature_errors (id, feature_id, session_id, error, error_type, attempt_number, created_at) VALUES (?1, ?2, ?3, 'err', 'other', 1, ?4)",
+            rusqlite::params![id, feature_id, session_id, ts],
+        ).unwrap();
+    }
+
+    /// Insert a quality_reflection with a specific created_at timestamp
+    fn insert_quality_reflection_with_ts(conn: &Connection, id: &str, project_id: &str, ts: i64) {
+        conn.execute(
+            "INSERT INTO quality_reflections (id, project_id, reflection_type, resolved, created_at) VALUES (?1, ?2, 'feature_complete', 0, ?3)",
+            rusqlite::params![id, project_id, ts],
+        ).unwrap();
+    }
+
+    /// Insert a session with a specific started_at timestamp
+    fn insert_session_with_ts(conn: &Connection, id: &str, project_id: &str, ts: i64) {
+        conn.execute(
+            "INSERT INTO sessions (id, project_id, session_number, status, is_initializer, started_at) VALUES (?1, ?2, 1, 'active', 0, ?3)",
+            rusqlite::params![id, project_id, ts],
+        ).unwrap();
+    }
+
+    /// Insert a feature with a specific updated_at timestamp
+    fn insert_feature_with_ts(conn: &Connection, id: &str, project_id: &str, ts: i64) {
+        conn.execute(
+            "INSERT INTO features (id, project_id, category, phase, description, status, updated_at) VALUES (?1, ?2, 'general', 1, 'desc', 'pending', ?3)",
+            rusqlite::params![id, project_id, ts],
+        ).unwrap();
+    }
+
+    // ---- Empty pool / empty DB ----
+
+    #[test]
+    fn query_activity_feed_empty_pool_returns_empty_page() {
+        let pool = ConnectionPool::new();
+        let page = query_activity_feed(&pool, &ActivityFeedFilters::default()).unwrap();
+        assert!(page.items.is_empty());
+        assert!(!page.has_more);
+        assert!(page.next_cursor.is_none());
+    }
+
+    #[test]
+    fn query_activity_feed_empty_db_returns_empty_page() {
+        let db = create_v2_db();
+        let pool = open_pool(&db);
+        let page = query_activity_feed(&pool, &ActivityFeedFilters::default()).unwrap();
+        assert!(page.items.is_empty());
+        assert!(!page.has_more);
+        assert!(page.next_cursor.is_none());
+    }
+
+    // ---- Single entity types appear in feed ----
+
+    #[test]
+    fn query_activity_feed_includes_commits() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_feature(conn, "f1", "p1", "pending");
+            insert_session(conn, "s1", "p1", "active");
+            insert_commit_with_ts(conn, "c1", "f1", "s1", "abc", 1000);
+        });
+        let pool = open_pool(&db);
+        let page = query_activity_feed(&pool, &ActivityFeedFilters::default()).unwrap();
+        assert!(!page.items.is_empty(), "Expected commits in feed");
+        let found = page.items.iter().any(|item| matches!(item, ActivityItem::Commit(_)));
+        assert!(found, "No Commit item in feed");
+    }
+
+    #[test]
+    fn query_activity_feed_includes_handoffs() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_session(conn, "s1", "p1", "active");
+            insert_handoff_with_ts(conn, "h1", "p1", "s1", 2000);
+        });
+        let pool = open_pool(&db);
+        let page = query_activity_feed(&pool, &ActivityFeedFilters::default()).unwrap();
+        let found = page.items.iter().any(|item| matches!(item, ActivityItem::Handoff(_)));
+        assert!(found, "No Handoff item in feed");
+    }
+
+    #[test]
+    fn query_activity_feed_includes_feature_errors() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_feature(conn, "f1", "p1", "failed");
+            insert_session(conn, "s1", "p1", "active");
+            insert_feature_error_with_ts(conn, "e1", "f1", "s1", 3000);
+        });
+        let pool = open_pool(&db);
+        let page = query_activity_feed(&pool, &ActivityFeedFilters::default()).unwrap();
+        let found = page.items.iter().any(|item| matches!(item, ActivityItem::FeatureError(_)));
+        assert!(found, "No FeatureError item in feed");
+    }
+
+    #[test]
+    fn query_activity_feed_includes_quality_reflections() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_quality_reflection_with_ts(conn, "qr1", "p1", 4000);
+        });
+        let pool = open_pool(&db);
+        let page = query_activity_feed(&pool, &ActivityFeedFilters::default()).unwrap();
+        let found = page.items.iter().any(|item| matches!(item, ActivityItem::QualityReflection(_)));
+        assert!(found, "No QualityReflection item in feed");
+    }
+
+    #[test]
+    fn query_activity_feed_includes_sessions_with_started_at() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_session_with_ts(conn, "s1", "p1", 5000);
+        });
+        let pool = open_pool(&db);
+        let page = query_activity_feed(&pool, &ActivityFeedFilters::default()).unwrap();
+        let found = page.items.iter().any(|item| matches!(item, ActivityItem::Session(_)));
+        assert!(found, "No Session item in feed");
+    }
+
+    #[test]
+    fn query_activity_feed_includes_features_with_updated_at() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_feature_with_ts(conn, "f1", "p1", 6000);
+        });
+        let pool = open_pool(&db);
+        let page = query_activity_feed(&pool, &ActivityFeedFilters::default()).unwrap();
+        let found = page.items.iter().any(|item| matches!(item, ActivityItem::Feature(_)));
+        assert!(found, "No Feature item in feed");
+    }
+
+    #[test]
+    fn query_activity_feed_session_without_started_at_excluded() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            // Session inserted with no started_at
+            conn.execute(
+                "INSERT INTO sessions (id, project_id, session_number, status, is_initializer) VALUES ('s1', 'p1', 1, 'pending', 0)",
+                [],
+            ).unwrap();
+        });
+        let pool = open_pool(&db);
+        let page = query_activity_feed(&pool, &ActivityFeedFilters::default()).unwrap();
+        let session_found = page.items.iter().any(|item| matches!(item, ActivityItem::Session(_)));
+        assert!(!session_found, "Session without started_at should not appear in feed");
+    }
+
+    #[test]
+    fn query_activity_feed_feature_without_updated_at_excluded() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            // Feature inserted without updated_at (NULL)
+            conn.execute(
+                "INSERT INTO features (id, project_id, category, phase, description, status) VALUES ('f1', 'p1', 'general', 1, 'desc', 'pending')",
+                [],
+            ).unwrap();
+        });
+        let pool = open_pool(&db);
+        let page = query_activity_feed(&pool, &ActivityFeedFilters::default()).unwrap();
+        let feature_found = page.items.iter().any(|item| matches!(item, ActivityItem::Feature(_)));
+        assert!(!feature_found, "Feature without updated_at should not appear in feed");
+    }
+
+    // ---- Multi-entity merge sort by timestamp DESC ----
+
+    #[test]
+    fn query_activity_feed_sorted_by_timestamp_descending() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_feature(conn, "f1", "p1", "pending");
+            insert_session(conn, "s1", "p1", "active");
+            // Insert entities at different timestamps
+            insert_commit_with_ts(conn, "c1", "f1", "s1", "abc", 1000);
+            insert_handoff_with_ts(conn, "h1", "p1", "s1", 3000);
+            insert_quality_reflection_with_ts(conn, "qr1", "p1", 2000);
+        });
+        let pool = open_pool(&db);
+        let page = query_activity_feed(&pool, &ActivityFeedFilters::default()).unwrap();
+
+        // Results should be sorted by timestamp DESC
+        let timestamps: Vec<i64> = page.items.iter().map(|i| i.activity_timestamp()).collect();
+        for i in 1..timestamps.len() {
+            assert!(
+                timestamps[i - 1] >= timestamps[i],
+                "Items not sorted DESC: timestamps[{}]={} < timestamps[{}]={}",
+                i - 1, timestamps[i - 1], i, timestamps[i]
+            );
+        }
+        // Verify highest timestamp is first
+        assert_eq!(timestamps[0], 3000, "Handoff (ts=3000) should be first");
+    }
+
+    #[test]
+    fn query_activity_feed_tiebreaker_by_meta_id_asc() {
+        // Two commits at same timestamp — should be ordered by meta_id ASC
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_feature(conn, "f1", "p1", "pending");
+            insert_session(conn, "s1", "p1", "active");
+            insert_commit_with_ts(conn, "c-zzz", "f1", "s1", "aaa", 1000);
+            insert_commit_with_ts(conn, "c-aaa", "f1", "s1", "bbb", 1000);
+        });
+        let pool = open_pool(&db);
+        let filters = ActivityFeedFilters {
+            entity_kinds: Some(vec!["commit".to_string()]),
+            ..Default::default()
+        };
+        let page = query_activity_feed(&pool, &filters).unwrap();
+        assert_eq!(page.items.len(), 2);
+        // meta_id is "alias:c-aaa" and "alias:c-zzz"; "alias:c-aaa" < "alias:c-zzz"
+        let first_id = page.items[0].activity_meta_id().to_string();
+        let second_id = page.items[1].activity_meta_id().to_string();
+        assert!(first_id < second_id, "First item meta_id ({first_id}) should be < second ({second_id})");
+    }
+
+    // ---- Pagination: limit and has_more ----
+
+    #[test]
+    fn query_activity_feed_default_limit_20() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_feature(conn, "f1", "p1", "pending");
+            insert_session(conn, "s1", "p1", "active");
+            // Insert 25 commits so we exceed default limit of 20
+            for i in 0..25_i64 {
+                insert_commit_with_ts(conn, &format!("c{i:03}"), "f1", "s1", &format!("hash{i}"), 1000 + i);
+            }
+        });
+        let pool = open_pool(&db);
+        let page = query_activity_feed(&pool, &ActivityFeedFilters::default()).unwrap();
+        // Default limit is 20
+        assert_eq!(page.items.len(), 20, "Default limit should be 20");
+        assert!(page.has_more, "has_more should be true when 25 items exist");
+        assert!(page.next_cursor.is_some(), "next_cursor should be set when has_more");
+    }
+
+    #[test]
+    fn query_activity_feed_custom_limit_respected() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_feature(conn, "f1", "p1", "pending");
+            insert_session(conn, "s1", "p1", "active");
+            for i in 0..10_i64 {
+                insert_commit_with_ts(conn, &format!("c{i:02}"), "f1", "s1", &format!("hash{i}"), 1000 + i);
+            }
+        });
+        let pool = open_pool(&db);
+        let filters = ActivityFeedFilters {
+            limit: Some(3),
+            ..Default::default()
+        };
+        let page = query_activity_feed(&pool, &filters).unwrap();
+        assert_eq!(page.items.len(), 3);
+        assert!(page.has_more);
+    }
+
+    #[test]
+    fn query_activity_feed_no_more_when_all_fit() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_feature(conn, "f1", "p1", "pending");
+            insert_session(conn, "s1", "p1", "active");
+            insert_commit_with_ts(conn, "c1", "f1", "s1", "abc", 1000);
+            insert_commit_with_ts(conn, "c2", "f1", "s1", "def", 2000);
+        });
+        let pool = open_pool(&db);
+        let filters = ActivityFeedFilters {
+            limit: Some(10),
+            ..Default::default()
+        };
+        let page = query_activity_feed(&pool, &filters).unwrap();
+        assert_eq!(page.items.len(), 2);
+        assert!(!page.has_more, "has_more should be false when all items fit");
+        assert!(page.next_cursor.is_none(), "next_cursor should be None when no more");
+    }
+
+    #[test]
+    fn query_activity_feed_limit_max_capped_at_1000() {
+        // Even with a very large limit value, results won't exceed 1000
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_feature(conn, "f1", "p1", "pending");
+            insert_session(conn, "s1", "p1", "active");
+            for i in 0..5_i64 {
+                insert_commit_with_ts(conn, &format!("c{i}"), "f1", "s1", &format!("hash{i}"), i);
+            }
+        });
+        let pool = open_pool(&db);
+        let filters = ActivityFeedFilters {
+            limit: Some(999_999),
+            ..Default::default()
+        };
+        let page = query_activity_feed(&pool, &filters).unwrap();
+        // Should return all 5 (less than 1000 max)
+        assert_eq!(page.items.len(), 5);
+        assert!(!page.has_more);
+    }
+
+    #[test]
+    fn query_activity_feed_limit_min_clamped_to_1() {
+        // Limit of 0 should be clamped to 1
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_feature(conn, "f1", "p1", "pending");
+            insert_session(conn, "s1", "p1", "active");
+            insert_commit_with_ts(conn, "c1", "f1", "s1", "abc", 1000);
+            insert_commit_with_ts(conn, "c2", "f1", "s1", "def", 2000);
+        });
+        let pool = open_pool(&db);
+        let filters = ActivityFeedFilters {
+            limit: Some(0),
+            ..Default::default()
+        };
+        let page = query_activity_feed(&pool, &filters).unwrap();
+        assert_eq!(page.items.len(), 1, "Limit 0 should be clamped to 1");
+        assert!(page.has_more, "has_more should be true when more items exist");
+    }
+
+    // ---- Cursor-based pagination ----
+
+    #[test]
+    fn query_activity_feed_cursor_pagination_returns_next_page() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_feature(conn, "f1", "p1", "pending");
+            insert_session(conn, "s1", "p1", "active");
+            // 5 commits at distinct timestamps
+            for i in 0..5_i64 {
+                insert_commit_with_ts(conn, &format!("c{i:02}"), "f1", "s1", &format!("h{i}"), 1000 + i);
+            }
+        });
+        let pool = open_pool(&db);
+
+        // Page 1: limit=2
+        let p1 = query_activity_feed(&pool, &ActivityFeedFilters {
+            limit: Some(2),
+            entity_kinds: Some(vec!["commit".to_string()]),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(p1.items.len(), 2);
+        assert!(p1.has_more);
+        let cursor = p1.next_cursor.clone().expect("next_cursor must be set");
+
+        // Page 2: use cursor
+        let p2 = query_activity_feed(&pool, &ActivityFeedFilters {
+            limit: Some(2),
+            entity_kinds: Some(vec!["commit".to_string()]),
+            cursor: Some(cursor),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(p2.items.len(), 2);
+
+        // Page 1 and Page 2 items should be disjoint (no duplicate meta_ids)
+        let p1_ids: std::collections::HashSet<&str> = p1.items.iter()
+            .map(|i| i.activity_meta_id())
+            .collect();
+        let p2_ids: std::collections::HashSet<&str> = p2.items.iter()
+            .map(|i| i.activity_meta_id())
+            .collect();
+        assert!(p1_ids.is_disjoint(&p2_ids), "Pages should have disjoint items");
+    }
+
+    #[test]
+    fn query_activity_feed_cursor_last_page_has_more_false() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_feature(conn, "f1", "p1", "pending");
+            insert_session(conn, "s1", "p1", "active");
+            for i in 0..3_i64 {
+                insert_commit_with_ts(conn, &format!("c{i}"), "f1", "s1", &format!("h{i}"), 1000 + i);
+            }
+        });
+        let pool = open_pool(&db);
+
+        let p1 = query_activity_feed(&pool, &ActivityFeedFilters {
+            limit: Some(2),
+            entity_kinds: Some(vec!["commit".to_string()]),
+            ..Default::default()
+        }).unwrap();
+        assert!(p1.has_more);
+        let cursor = p1.next_cursor.unwrap();
+
+        let p2 = query_activity_feed(&pool, &ActivityFeedFilters {
+            limit: Some(2),
+            entity_kinds: Some(vec!["commit".to_string()]),
+            cursor: Some(cursor),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(p2.items.len(), 1, "Last page should have 1 remaining item");
+        assert!(!p2.has_more, "Last page has_more should be false");
+        assert!(p2.next_cursor.is_none(), "Last page next_cursor should be None");
+    }
+
+    #[test]
+    fn query_activity_feed_next_cursor_points_to_last_item_on_page() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_feature(conn, "f1", "p1", "pending");
+            insert_session(conn, "s1", "p1", "active");
+            for i in 0..5_i64 {
+                insert_commit_with_ts(conn, &format!("c{i:02}"), "f1", "s1", &format!("h{i}"), 2000 - i);
+            }
+        });
+        let pool = open_pool(&db);
+
+        let page = query_activity_feed(&pool, &ActivityFeedFilters {
+            limit: Some(3),
+            entity_kinds: Some(vec!["commit".to_string()]),
+            ..Default::default()
+        }).unwrap();
+        assert!(page.has_more);
+        let cursor = page.next_cursor.as_ref().unwrap();
+        // The cursor should encode the timestamp of the last item on this page
+        let last_item = page.items.last().unwrap();
+        let expected_cursor = conductor_core::encode_activity_cursor(
+            last_item.activity_timestamp(),
+            last_item.activity_meta_id(),
+        );
+        assert_eq!(cursor, &expected_cursor, "next_cursor should encode last item on page");
+    }
+
+    #[test]
+    fn query_activity_feed_all_pages_cover_all_items() {
+        // Exhaustively paginate and collect all items
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_feature(conn, "f1", "p1", "pending");
+            insert_session(conn, "s1", "p1", "active");
+            for i in 0..7_i64 {
+                insert_commit_with_ts(conn, &format!("c{i:02}"), "f1", "s1", &format!("h{i}"), 1000 + i);
+            }
+        });
+        let pool = open_pool(&db);
+
+        let mut all_ids: Vec<String> = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let page = query_activity_feed(&pool, &ActivityFeedFilters {
+                limit: Some(3),
+                entity_kinds: Some(vec!["commit".to_string()]),
+                cursor: cursor.clone(),
+                ..Default::default()
+            }).unwrap();
+            for item in &page.items {
+                all_ids.push(item.activity_meta_id().to_string());
+            }
+            if !page.has_more {
+                break;
+            }
+            cursor = page.next_cursor;
+        }
+
+        assert_eq!(all_ids.len(), 7, "Should have collected all 7 items across pages");
+        // No duplicates
+        let unique_ids: std::collections::HashSet<&str> = all_ids.iter().map(|s| s.as_str()).collect();
+        assert_eq!(unique_ids.len(), 7, "Should have no duplicate items across pages");
+    }
+
+    // ---- entity_kinds filter ----
+
+    #[test]
+    fn query_activity_feed_entity_kinds_commits_only() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_feature(conn, "f1", "p1", "pending");
+            insert_session(conn, "s1", "p1", "active");
+            insert_commit_with_ts(conn, "c1", "f1", "s1", "abc", 1000);
+            insert_handoff_with_ts(conn, "h1", "p1", "s1", 2000);
+            insert_quality_reflection_with_ts(conn, "qr1", "p1", 3000);
+        });
+        let pool = open_pool(&db);
+        let filters = ActivityFeedFilters {
+            entity_kinds: Some(vec!["commit".to_string()]),
+            ..Default::default()
+        };
+        let page = query_activity_feed(&pool, &filters).unwrap();
+        assert!(!page.items.is_empty(), "Expected commits in result");
+        for item in &page.items {
+            assert!(matches!(item, ActivityItem::Commit(_)), "Only commits expected, got other kind");
+        }
+    }
+
+    #[test]
+    fn query_activity_feed_entity_kinds_handoffs_only() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_feature(conn, "f1", "p1", "pending");
+            insert_session(conn, "s1", "p1", "active");
+            insert_commit_with_ts(conn, "c1", "f1", "s1", "abc", 1000);
+            insert_handoff_with_ts(conn, "h1", "p1", "s1", 2000);
+        });
+        let pool = open_pool(&db);
+        let filters = ActivityFeedFilters {
+            entity_kinds: Some(vec!["handoff".to_string()]),
+            ..Default::default()
+        };
+        let page = query_activity_feed(&pool, &filters).unwrap();
+        assert!(!page.items.is_empty());
+        for item in &page.items {
+            assert!(matches!(item, ActivityItem::Handoff(_)), "Only handoffs expected");
+        }
+    }
+
+    #[test]
+    fn query_activity_feed_entity_kinds_multiple_kinds_allowed() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_feature(conn, "f1", "p1", "pending");
+            insert_session(conn, "s1", "p1", "active");
+            insert_commit_with_ts(conn, "c1", "f1", "s1", "abc", 1000);
+            insert_handoff_with_ts(conn, "h1", "p1", "s1", 2000);
+            insert_quality_reflection_with_ts(conn, "qr1", "p1", 3000);
+        });
+        let pool = open_pool(&db);
+        let filters = ActivityFeedFilters {
+            entity_kinds: Some(vec!["commit".to_string(), "handoff".to_string()]),
+            ..Default::default()
+        };
+        let page = query_activity_feed(&pool, &filters).unwrap();
+        assert_eq!(page.items.len(), 2, "Expected commit and handoff only");
+        let has_commit = page.items.iter().any(|i| matches!(i, ActivityItem::Commit(_)));
+        let has_handoff = page.items.iter().any(|i| matches!(i, ActivityItem::Handoff(_)));
+        let has_qr = page.items.iter().any(|i| matches!(i, ActivityItem::QualityReflection(_)));
+        assert!(has_commit);
+        assert!(has_handoff);
+        assert!(!has_qr, "quality_reflection should not appear when not in entity_kinds");
+    }
+
+    #[test]
+    fn query_activity_feed_empty_entity_kinds_returns_all() {
+        // Empty vec means "all kinds"
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_feature(conn, "f1", "p1", "pending");
+            insert_session(conn, "s1", "p1", "active");
+            insert_commit_with_ts(conn, "c1", "f1", "s1", "abc", 1000);
+            insert_handoff_with_ts(conn, "h1", "p1", "s1", 2000);
+        });
+        let pool = open_pool(&db);
+        let filters = ActivityFeedFilters {
+            entity_kinds: Some(vec![]), // empty = all
+            ..Default::default()
+        };
+        let page = query_activity_feed(&pool, &filters).unwrap();
+        // Should see both commit and handoff
+        let has_commit = page.items.iter().any(|i| matches!(i, ActivityItem::Commit(_)));
+        let has_handoff = page.items.iter().any(|i| matches!(i, ActivityItem::Handoff(_)));
+        assert!(has_commit, "commit should be present with empty entity_kinds");
+        assert!(has_handoff, "handoff should be present with empty entity_kinds");
+    }
+
+    #[test]
+    fn query_activity_feed_none_entity_kinds_returns_all() {
+        // None means "all kinds" (default)
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_feature(conn, "f1", "p1", "pending");
+            insert_session(conn, "s1", "p1", "active");
+            insert_commit_with_ts(conn, "c1", "f1", "s1", "abc", 1000);
+            insert_handoff_with_ts(conn, "h1", "p1", "s1", 2000);
+        });
+        let pool = open_pool(&db);
+        let page = query_activity_feed(&pool, &ActivityFeedFilters::default()).unwrap();
+        let has_commit = page.items.iter().any(|i| matches!(i, ActivityItem::Commit(_)));
+        let has_handoff = page.items.iter().any(|i| matches!(i, ActivityItem::Handoff(_)));
+        assert!(has_commit);
+        assert!(has_handoff);
+    }
+
+    // ---- source_alias filter ----
+
+    #[test]
+    fn query_activity_feed_source_alias_filter_skips_other_dbs() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_feature(conn, "f1", "p1", "pending");
+            insert_session(conn, "s1", "p1", "active");
+            insert_commit_with_ts(conn, "c1", "f1", "s1", "abc", 1000);
+        });
+        let pool = ConnectionPool::new();
+        let db_conn = pool.open_database(db.path()).unwrap();
+        let real_alias = db_conn.alias.clone();
+
+        // Filter with real alias — should return the commit
+        let page_real = query_activity_feed(&pool, &ActivityFeedFilters {
+            source_alias: Some(real_alias),
+            ..Default::default()
+        }).unwrap();
+        assert!(!page_real.items.is_empty(), "Expected items with correct alias");
+
+        // Filter with non-existent alias — should return empty
+        let page_none = query_activity_feed(&pool, &ActivityFeedFilters {
+            source_alias: Some("nonexistent-alias-xyz".to_string()),
+            ..Default::default()
+        }).unwrap();
+        assert!(page_none.items.is_empty(), "Expected empty with wrong alias");
+    }
+
+    // ---- project_id filter ----
+
+    #[test]
+    fn query_activity_feed_project_id_filter_restricts_commits() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "proj-a", "Project A", "rust");
+            insert_project(conn, "proj-b", "Project B", "rust");
+            insert_feature(conn, "f1", "proj-a", "pending");
+            insert_feature(conn, "f2", "proj-b", "pending");
+            insert_session(conn, "s1", "proj-a", "active");
+            insert_session(conn, "s2", "proj-b", "active");
+            insert_commit_with_ts(conn, "c1", "f1", "s1", "aaa", 1000);
+            insert_commit_with_ts(conn, "c2", "f2", "s2", "bbb", 2000);
+        });
+        let pool = open_pool(&db);
+        let alias = pool.get_active_databases()[0].alias.clone();
+        let composite_pid = make_composite_id(&alias, "proj-a");
+
+        let page = query_activity_feed(&pool, &ActivityFeedFilters {
+            project_id: Some(composite_pid),
+            entity_kinds: Some(vec!["commit".to_string()]),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(page.items.len(), 1, "Expected only commits for proj-a");
+        if let ActivityItem::Commit(c) = &page.items[0] {
+            assert_eq!(c.id, "c1");
+        } else {
+            panic!("Expected commit");
+        }
+    }
+
+    #[test]
+    fn query_activity_feed_project_id_filter_restricts_handoffs() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "proj-a", "Project A", "rust");
+            insert_project(conn, "proj-b", "Project B", "rust");
+            insert_session(conn, "s1", "proj-a", "active");
+            insert_session(conn, "s2", "proj-b", "active");
+            insert_handoff_with_ts(conn, "h1", "proj-a", "s1", 1000);
+            insert_handoff_with_ts(conn, "h2", "proj-b", "s2", 2000);
+        });
+        let pool = open_pool(&db);
+        let alias = pool.get_active_databases()[0].alias.clone();
+        let composite_pid = make_composite_id(&alias, "proj-b");
+
+        let page = query_activity_feed(&pool, &ActivityFeedFilters {
+            project_id: Some(composite_pid),
+            entity_kinds: Some(vec!["handoff".to_string()]),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(page.items.len(), 1, "Expected only handoffs for proj-b");
+        if let ActivityItem::Handoff(h) = &page.items[0] {
+            assert_eq!(h.id, "h2");
+        } else {
+            panic!("Expected handoff");
+        }
+    }
+
+    #[test]
+    fn query_activity_feed_wrong_alias_project_id_returns_empty() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_feature(conn, "f1", "p1", "pending");
+            insert_session(conn, "s1", "p1", "active");
+            insert_commit_with_ts(conn, "c1", "f1", "s1", "abc", 1000);
+        });
+        let pool = open_pool(&db);
+        // Use wrong alias in composite project_id
+        let page = query_activity_feed(&pool, &ActivityFeedFilters {
+            project_id: Some("wrong-alias:p1".to_string()),
+            ..Default::default()
+        }).unwrap();
+        assert!(page.items.is_empty(), "Wrong alias should produce empty result");
+    }
+
+    // ---- V1 DB: commits, feature_errors excluded (schema V2 only) ----
+
+    #[test]
+    fn query_activity_feed_v1_db_skips_commits_and_feature_errors() {
+        let db = create_v1_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_session_with_ts(conn, "s1", "p1", 1000);
+            // Insert a commit and feature_error (tables exist in V1 schema we created)
+            insert_commit_with_ts(conn, "c1", "f1", "s1", "abc", 2000);
+            insert_feature_error_with_ts(conn, "e1", "f1", "s1", 3000);
+        });
+        let pool = open_pool(&db);
+        // V1 DB: collect_commits_for_feed returns empty when schema != V2
+        // V1 DB: collect_feature_errors_for_feed returns empty when schema != V2
+        let page = query_activity_feed(&pool, &ActivityFeedFilters {
+            entity_kinds: Some(vec!["commit".to_string(), "feature_error".to_string()]),
+            ..Default::default()
+        }).unwrap();
+        // V1 DBs skip commits and feature_errors — result should be empty
+        assert!(page.items.is_empty(), "V1 DB should produce no commits or feature_errors");
+    }
+
+    // ---- Multi-database: merge across DBs ----
+
+    #[test]
+    fn query_activity_feed_merges_across_multiple_dbs() {
+        let db1 = create_v2_db();
+        let db2 = create_v2_db();
+        with_write_conn(&db1, |conn| {
+            insert_project(conn, "p1", "Project1", "rust");
+            insert_feature(conn, "f1", "p1", "pending");
+            insert_session(conn, "s1", "p1", "active");
+            insert_commit_with_ts(conn, "c1", "f1", "s1", "aaa", 1000);
+        });
+        with_write_conn(&db2, |conn| {
+            insert_project(conn, "p2", "Project2", "rust");
+            insert_feature(conn, "f2", "p2", "pending");
+            insert_session(conn, "s2", "p2", "active");
+            insert_commit_with_ts(conn, "c2", "f2", "s2", "bbb", 2000);
+        });
+        let pool = ConnectionPool::new();
+        pool.open_database(db1.path()).unwrap();
+        pool.open_database(db2.path()).unwrap();
+
+        let page = query_activity_feed(&pool, &ActivityFeedFilters {
+            entity_kinds: Some(vec!["commit".to_string()]),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(page.items.len(), 2, "Expected commits from both DBs");
+
+        // Should be ordered timestamp DESC (c2 at 2000 first, c1 at 1000 second)
+        assert_eq!(page.items[0].activity_timestamp(), 2000);
+        assert_eq!(page.items[1].activity_timestamp(), 1000);
+    }
+
+    // ---- ActivityItem serde tag in feed output ----
+
+    #[test]
+    fn query_activity_feed_items_serialize_with_kind_tag() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_feature(conn, "f1", "p1", "pending");
+            insert_session(conn, "s1", "p1", "active");
+            insert_commit_with_ts(conn, "c1", "f1", "s1", "abc", 1000);
+        });
+        let pool = open_pool(&db);
+        let page = query_activity_feed(&pool, &ActivityFeedFilters {
+            entity_kinds: Some(vec!["commit".to_string()]),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(page.items.len(), 1);
+        let json = serde_json::to_string(&page.items[0]).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["_kind"], "commit", "ActivityItem must serialize _kind tag");
+        assert!(v.get("_id").is_some(), "_id meta field should be present");
+        assert!(v.get("commit_hash").is_some(), "commit_hash should be present");
+    }
+
+    #[test]
+    fn query_activity_feed_page_serializes_correctly() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_feature(conn, "f1", "p1", "pending");
+            insert_session(conn, "s1", "p1", "active");
+            for i in 0..3_i64 {
+                insert_commit_with_ts(conn, &format!("c{i}"), "f1", "s1", &format!("h{i}"), 1000 + i);
+            }
+        });
+        let pool = open_pool(&db);
+        let page = query_activity_feed(&pool, &ActivityFeedFilters {
+            limit: Some(2),
+            entity_kinds: Some(vec!["commit".to_string()]),
+            ..Default::default()
+        }).unwrap();
+        let json = serde_json::to_string(&page).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(v.get("items").is_some(), "items key missing");
+        assert!(v.get("nextCursor").is_some(), "nextCursor key missing (camelCase)");
+        assert!(v.get("hasMore").is_some(), "hasMore key missing (camelCase)");
+        assert_eq!(v["hasMore"], true);
+        assert_eq!(v["items"].as_array().unwrap().len(), 2);
+    }
+
+    // ---- meta_id format in feed items ----
+
+    #[test]
+    fn query_activity_feed_commit_has_correct_meta_id() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_feature(conn, "f1", "p1", "pending");
+            insert_session(conn, "s1", "p1", "active");
+            insert_commit_with_ts(conn, "commit-uuid", "f1", "s1", "abc", 1000);
+        });
+        let pool = open_pool(&db);
+        let page = query_activity_feed(&pool, &ActivityFeedFilters {
+            entity_kinds: Some(vec!["commit".to_string()]),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(page.items.len(), 1);
+        let meta_id = page.items[0].activity_meta_id();
+        assert!(meta_id.ends_with(":commit-uuid"), "meta_id should end with :commit-uuid, got: {meta_id}");
+        assert!(meta_id.contains(':'), "meta_id must be composite alias:id");
+    }
+
+    #[test]
+    fn query_activity_feed_session_has_correct_meta_id() {
+        let db = create_v2_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_session_with_ts(conn, "sess-uuid", "p1", 5000);
+        });
+        let pool = open_pool(&db);
+        let page = query_activity_feed(&pool, &ActivityFeedFilters {
+            entity_kinds: Some(vec!["session".to_string()]),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(page.items.len(), 1);
+        let meta_id = page.items[0].activity_meta_id();
+        assert!(meta_id.ends_with(":sess-uuid"), "meta_id: {meta_id}");
+    }
 }

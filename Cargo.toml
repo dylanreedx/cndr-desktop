@@ -26,6 +26,7 @@ dashmap = "6"
 parking_lot = "0.12"
 thiserror = "2"
 tempfile = "3"
+notify = { version = "6", features = ["macos_fsevent"] }
 
 [profile.dev]
 incremental = false
