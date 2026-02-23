@@ -5,6 +5,8 @@
   import { setupDbChangedListener } from '$lib/query/invalidation.js';
   import { page } from '$app/stores';
   import { createStatsQuery, createRescanDatabasesMutation } from '$lib/query/hooks.js';
+  import CommandPalette from '$lib/components/CommandPalette.svelte';
+  import { toggleCommandPalette } from '$lib/stores/command-palette.svelte.js';
 
   const queryClient = new QueryClient({
     defaultOptions: {
@@ -17,16 +19,25 @@
 
   let unlisten: (() => void) | undefined;
 
+  function handleKeydown(e: KeyboardEvent) {
+    if ((e.metaKey || e.ctrlKey) && e.key === 'k') {
+      e.preventDefault();
+      toggleCommandPalette();
+    }
+  }
+
   onMount(async () => {
     try {
       unlisten = await setupDbChangedListener(queryClient);
     } catch (e) {
       console.warn('Failed to set up db-changed listener:', e);
     }
+    document.addEventListener('keydown', handleKeydown);
   });
 
   onDestroy(() => {
     unlisten?.();
+    document.removeEventListener('keydown', handleKeydown);
   });
 
   let { children } = $props();
@@ -87,6 +98,7 @@
 </script>
 
 <QueryClientProvider client={queryClient}>
+  <CommandPalette />
   {#if ($page.url.pathname as string) !== '/setup'}
     <div class="flex h-screen overflow-hidden">
       <!-- Sidebar rail: w-14, flex-col, border-r, bg-sidebar -->
