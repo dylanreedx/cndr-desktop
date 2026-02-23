@@ -556,7 +556,7 @@ pub fn run() {
 
             // Start watching the `.conductor` directory for each discovered DB.
             for db in &databases {
-                // db.path is .../project/.conductor/db.sqlite
+                // db.path is .../project/.conductor/conductor.db
                 // We want to watch .../project/.conductor/
                 if let Some(conductor_dir) = db.path.parent() {
                     // Ignore watch errors (path may have disappeared between scan and watch).

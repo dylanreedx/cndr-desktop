@@ -287,13 +287,13 @@ mod tests {
 
     #[test]
     fn derive_alias_standard_conductor_path() {
-        let path = "/home/user/my-project/.conductor/db.sqlite";
+        let path = "/home/user/my-project/.conductor/conductor.db";
         assert_eq!(derive_alias(path), "my-project");
     }
 
     #[test]
     fn derive_alias_nested_path() {
-        let path = "/workspace/org/repo/.conductor/db.sqlite";
+        let path = "/workspace/org/repo/.conductor/conductor.db";
         assert_eq!(derive_alias(path), "repo");
     }
 
@@ -306,13 +306,13 @@ mod tests {
     #[test]
     fn derive_alias_conductor_at_root() {
         // .conductor is at position 0 in parts (after filtering empty)
-        let path = "/.conductor/db.sqlite";
+        let path = "/.conductor/conductor.db";
         assert_eq!(derive_alias(path), "root");
     }
 
     #[test]
     fn derive_alias_relative_like_path() {
-        let path = "project/.conductor/db.sqlite";
+        let path = "project/.conductor/conductor.db";
         assert_eq!(derive_alias(path), "project");
     }
 

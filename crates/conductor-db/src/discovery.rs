@@ -11,7 +11,7 @@ pub struct DiscoveredDb {
     pub alias: String,
 }
 
-/// Scan the configured paths for `.conductor/db.sqlite` files.
+/// Scan the configured paths for `.conductor/conductor.db` files.
 ///
 /// Each entry in `config.scan_paths` is scanned up to `config.scan_depth`
 /// levels deep.  I/O errors are silently absorbed; the function always
@@ -28,9 +28,9 @@ pub fn scan_for_databases(config: &Config) -> Vec<DiscoveredDb> {
     results
 }
 
-/// Recursively scan `dir` for `.conductor/db.sqlite`.
+/// Recursively scan `dir` for `.conductor/conductor.db`.
 ///
-/// - Checks `dir/.conductor/db.sqlite` first.
+/// - Checks `dir/.conductor/conductor.db` first.
 /// - If `current_depth < max_depth`, recurses into non-excluded subdirectories.
 /// - Symlinks are skipped (only plain directories are entered).
 fn scan_dir(
@@ -41,7 +41,7 @@ fn scan_dir(
     results: &mut Vec<DiscoveredDb>,
 ) {
     // Check whether this directory contains a conductor database.
-    let db_path = dir.join(".conductor").join("db.sqlite");
+    let db_path = dir.join(".conductor").join("conductor.db");
     if db_path.is_file() {
         let alias = derive_alias(&db_path);
         results.push(DiscoveredDb {
@@ -124,8 +124,8 @@ mod tests {
         }
     }
 
-    /// Create a `.conductor/db.sqlite` file at `base/subpath/.conductor/db.sqlite`.
-    /// If `subpath` is empty (""), creates it directly at `base/.conductor/db.sqlite`.
+    /// Create a `.conductor/conductor.db` file at `base/subpath/.conductor/conductor.db`.
+    /// If `subpath` is empty (""), creates it directly at `base/.conductor/conductor.db`.
     fn create_conductor_db(base: &Path, subpath: &str) {
         let project_dir = if subpath.is_empty() {
             base.to_path_buf()
@@ -135,8 +135,8 @@ mod tests {
         let conductor_dir = project_dir.join(".conductor");
         fs::create_dir_all(&conductor_dir)
             .expect("failed to create .conductor dir");
-        fs::write(conductor_dir.join("db.sqlite"), b"SQLite format 3\x00")
-            .expect("failed to write db.sqlite");
+        fs::write(conductor_dir.join("conductor.db"), b"SQLite format 3\x00")
+            .expect("failed to write conductor.db");
     }
 
     /// Collect all aliases from a scan result into a HashSet.
@@ -216,9 +216,9 @@ mod tests {
     #[test]
     fn scan_respects_depth_zero() {
         let tmp = TempDir::new().unwrap();
-        // Root-level db: scan_root/.conductor/db.sqlite — should be found
+        // Root-level db: scan_root/.conductor/conductor.db — should be found
         create_conductor_db(tmp.path(), "");
-        // Depth-1 child: scan_root/child/.conductor/db.sqlite — should NOT be found
+        // Depth-1 child: scan_root/child/.conductor/conductor.db — should NOT be found
         create_conductor_db(&tmp.path().join("child"), "");
 
         let config = make_config(
@@ -237,9 +237,9 @@ mod tests {
     #[test]
     fn scan_respects_depth_one() {
         let tmp = TempDir::new().unwrap();
-        // Depth-1: scan_root/level1/.conductor/db.sqlite — FOUND
+        // Depth-1: scan_root/level1/.conductor/conductor.db — FOUND
         create_conductor_db(&tmp.path().join("level1"), "");
-        // Depth-2: scan_root/level1/level2/.conductor/db.sqlite — NOT found
+        // Depth-2: scan_root/level1/level2/.conductor/conductor.db — NOT found
         create_conductor_db(&tmp.path().join("level1").join("level2"), "");
 
         let config = make_config(
@@ -352,12 +352,12 @@ mod tests {
     }
 
     // ---------------------------------------------------------------
-    // Test 11: db.sqlite directly in scan root itself
+    // Test 11: conductor.db directly in scan root itself
     // ---------------------------------------------------------------
     #[test]
     fn scan_db_at_scan_root_itself() {
         let tmp = TempDir::new().unwrap();
-        // Place .conductor/db.sqlite directly inside the scan root (depth 0)
+        // Place .conductor/conductor.db directly inside the scan root (depth 0)
         create_conductor_db(tmp.path(), "");
 
         let config = make_config(
@@ -366,7 +366,7 @@ mod tests {
             vec![],
         );
         let results = scan_for_databases(&config);
-        assert_eq!(results.len(), 1, "should find db.sqlite at the scan root itself");
+        assert_eq!(results.len(), 1, "should find conductor.db at the scan root itself");
         assert!(results[0].path.is_file());
     }
 

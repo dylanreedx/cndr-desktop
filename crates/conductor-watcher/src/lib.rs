@@ -31,7 +31,7 @@ pub type WatcherResult<T> = Result<T, WatcherError>;
 pub struct DbChangedPayload {
     /// The alias for the source database that changed.
     pub alias: String,
-    /// Absolute path to the `db.sqlite` file that changed.
+    /// Absolute path to the `conductor.db` file that changed.
     pub path: String,
     /// A human-readable kind string describing the FS event.
     pub kind: String,
@@ -50,7 +50,7 @@ struct WatchMessage {
 // DATABASE FILE WATCHER
 // ============================================================
 
-/// Watches `.conductor` directories for changes to `db.sqlite` files.
+/// Watches `.conductor` directories for changes to `conductor.db` files.
 ///
 /// When a change is detected the watcher:
 /// 1. Invalidates the `QueryCache` entries sourced from that database.
@@ -70,7 +70,7 @@ impl DatabaseFileWatcher {
     ///
     /// - `cache` — shared query cache that will be invalidated on DB changes.
     /// - `event_emitter` — closure called with a [`DbChangedPayload`] whenever
-    ///   `db.sqlite` changes.  The closure must be `Send + 'static`.
+    ///   `conductor.db` changes.  The closure must be `Send + 'static`.
     pub fn new<F>(cache: Arc<QueryCache>, event_emitter: F) -> WatcherResult<Self>
     where
         F: Fn(DbChangedPayload) + Send + 'static,
@@ -85,7 +85,7 @@ impl DatabaseFileWatcher {
             thread::spawn(move || {
                 for msg in rx {
                     // The alias is the grandparent directory name:
-                    // .../project-name/.conductor/db.sqlite
+                    // .../project-name/.conductor/conductor.db
                     //         ^^^^^^^^^^^
                     let alias = msg
                         .path
@@ -120,8 +120,8 @@ impl DatabaseFileWatcher {
             };
 
             for path in event.paths {
-                // Only care about db.sqlite — ignore WAL (-wal) and SHM (-shm).
-                if !path.file_name().and_then(|n| n.to_str()).map(|n| n == "db.sqlite").unwrap_or(false) {
+                // Only care about conductor.db — ignore WAL (-wal) and SHM (-shm).
+                if !path.file_name().and_then(|n| n.to_str()).map(|n| n == "conductor.db").unwrap_or(false) {
                     continue;
                 }
 
@@ -141,7 +141,7 @@ impl DatabaseFileWatcher {
 
     /// Begin watching a `.conductor` directory for changes.
     ///
-    /// Pass the `.conductor` directory path (not `db.sqlite` directly).
+    /// Pass the `.conductor` directory path (not `conductor.db` directly).
     /// Using the directory gives more reliable FSEvents delivery on macOS.
     pub fn watch(&mut self, dir: &std::path::Path) -> WatcherResult<()> {
         self._watcher.watch(dir, RecursiveMode::NonRecursive)?;
@@ -182,14 +182,14 @@ mod tests {
     fn db_changed_payload_serializes() {
         let payload = DbChangedPayload {
             alias: "my-project".to_string(),
-            path: "/home/user/my-project/.conductor/db.sqlite".to_string(),
+            path: "/home/user/my-project/.conductor/conductor.db".to_string(),
             kind: "modify".to_string(),
         };
         let json = serde_json::to_string(&payload).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(v["alias"], "my-project");
         assert_eq!(v["kind"], "modify");
-        assert!(v["path"].as_str().unwrap().ends_with("db.sqlite"));
+        assert!(v["path"].as_str().unwrap().ends_with("conductor.db"));
     }
 
     #[test]
@@ -261,17 +261,17 @@ mod tests {
 
     // ---- watcher_filters_non_db_paths ----
 
-    /// The filter helper only accepts files named exactly "db.sqlite".
+    /// The filter helper only accepts files named exactly "conductor.db".
     /// We test the filter logic directly via the path-matching predicate
     /// embedded in the watcher closure.
     #[test]
     fn watcher_filters_non_db_paths() {
         // Paths that should NOT pass the filter
         let rejected: Vec<std::path::PathBuf> = vec![
-            "/project/.conductor/db.sqlite-wal".into(),
-            "/project/.conductor/db.sqlite-shm".into(),
+            "/project/.conductor/conductor.db-wal".into(),
+            "/project/.conductor/conductor.db-shm".into(),
             "/project/.conductor/other.db".into(),
-            "/project/.conductor/db.sqlite.bak".into(),
+            "/project/.conductor/conductor.db.bak".into(),
             "/project/.conductor/".into(),
             "/project/.conductor/db".into(),
         ];
@@ -279,7 +279,7 @@ mod tests {
             let passes = path
                 .file_name()
                 .and_then(|n| n.to_str())
-                .map(|n| n == "db.sqlite")
+                .map(|n| n == "conductor.db")
                 .unwrap_or(false);
             assert!(
                 !passes,
@@ -290,14 +290,14 @@ mod tests {
 
         // Paths that SHOULD pass the filter
         let accepted: Vec<std::path::PathBuf> = vec![
-            "/project/.conductor/db.sqlite".into(),
-            "/other/project/.conductor/db.sqlite".into(),
+            "/project/.conductor/conductor.db".into(),
+            "/other/project/.conductor/conductor.db".into(),
         ];
         for path in accepted {
             let passes = path
                 .file_name()
                 .and_then(|n| n.to_str())
-                .map(|n| n == "db.sqlite")
+                .map(|n| n == "conductor.db")
                 .unwrap_or(false);
             assert!(passes, "path {:?} should pass the filter but didn't", path);
         }
@@ -305,7 +305,7 @@ mod tests {
 
     // ---- watcher_emits_on_db_sqlite_change ----
 
-    /// Writing to a watched `db.sqlite` file triggers the emitter with the
+    /// Writing to a watched `conductor.db` file triggers the emitter with the
     /// correct alias derived from the grandparent directory name.
     #[test]
     fn watcher_emits_on_db_sqlite_change() {
@@ -314,11 +314,11 @@ mod tests {
 
         let tmp = tempfile::TempDir::new().expect("TempDir creation failed");
 
-        // Build:  <tmp>/my-project/.conductor/db.sqlite
+        // Build:  <tmp>/my-project/.conductor/conductor.db
         let project_dir = tmp.path().join("my-project");
         let conductor_dir = project_dir.join(".conductor");
         std::fs::create_dir_all(&conductor_dir).expect("mkdir failed");
-        let db_path = conductor_dir.join("db.sqlite");
+        let db_path = conductor_dir.join("conductor.db");
         std::fs::write(&db_path, b"initial").expect("write failed");
 
         let cache = Arc::new(QueryCache::new());
@@ -359,8 +359,8 @@ mod tests {
             "alias should be the grandparent directory name"
         );
         assert!(
-            first.path.ends_with("db.sqlite"),
-            "path should point at db.sqlite"
+            first.path.ends_with("conductor.db"),
+            "path should point at conductor.db"
         );
         // The event kind on a write is either "modify" or "create" depending on the OS/backend.
         assert!(
@@ -372,7 +372,7 @@ mod tests {
 
     // ---- watcher_calls_invalidate_by_source ----
 
-    /// When a `db.sqlite` change is detected, the cache entries tagged with the
+    /// When a `conductor.db` change is detected, the cache entries tagged with the
     /// corresponding alias source are invalidated.
     #[test]
     fn watcher_calls_invalidate_by_source() {
@@ -381,10 +381,10 @@ mod tests {
 
         let tmp = tempfile::TempDir::new().expect("TempDir creation failed");
 
-        // Build:  <tmp>/work/.conductor/db.sqlite
+        // Build:  <tmp>/work/.conductor/conductor.db
         let conductor_dir = tmp.path().join("work").join(".conductor");
         std::fs::create_dir_all(&conductor_dir).expect("mkdir failed");
-        let db_path = conductor_dir.join("db.sqlite");
+        let db_path = conductor_dir.join("conductor.db");
         std::fs::write(&db_path, b"seed").expect("write failed");
 
         let cache = Arc::new(QueryCache::new());
