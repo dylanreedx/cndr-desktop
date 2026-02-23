@@ -18,7 +18,7 @@ import {
   BOARD_COLUMN_STATUSES,
   BOARD_COLUMN_TITLES,
   type BoardColumn,
-} from '$lib/board/types.js';
+} from '../../lib/board/types.js';
 
 // ===================
 // Constants
