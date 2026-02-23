@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
-use tauri::{Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use conductor_cache::QueryCache;
 use conductor_config::{ConfigManager, PartialSyncConfig};
@@ -16,6 +16,32 @@ use conductor_core::{
 };
 use conductor_db::{scan_for_databases, ConnectionPool, DiscoveredDb};
 use conductor_watcher::DatabaseFileWatcher;
+
+// ===================
+// SYNC STATUS
+// ===================
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncStatus {
+    pub database_count: usize,
+    pub last_changed_at: Option<i64>,
+}
+
+// ===================
+// TRAY HELPER
+// ===================
+
+fn update_tray_tooltip(app: &AppHandle, db_count: usize, ts: Option<i64>) {
+    let tooltip = if let Some(t) = ts {
+        format!("Conductor — {db_count} database(s) — last sync: {t}")
+    } else {
+        format!("Conductor — {db_count} database(s)")
+    };
+    if let Some(tray) = app.tray_by_id("main") {
+        let _ = tray.set_tooltip(Some(&tooltip));
+    }
+}
 
 // ===================
 // LOCAL DTO
@@ -53,6 +79,7 @@ pub struct AppState {
     pub watcher: Mutex<DatabaseFileWatcher>,
     pub config_manager: ConfigManager,
     pub databases: Mutex<Vec<DiscoveredDb>>,
+    pub last_changed_at: Mutex<Option<i64>>,
 }
 
 // ===================
@@ -397,6 +424,24 @@ fn rescan_databases(state: State<'_, AppState>) -> Result<Vec<DatabaseConnection
 }
 
 // ===================
+// SYNC STATUS COMMAND
+// ===================
+
+#[tauri::command]
+fn get_sync_status(state: State<'_, AppState>) -> Result<SyncStatus, String> {
+    let database_count = state.pool.get_databases_meta().len();
+    let last_changed_at = state
+        .last_changed_at
+        .lock()
+        .map_err(|_| "lock poisoned".to_string())?
+        .clone();
+    Ok(SyncStatus {
+        database_count,
+        last_changed_at,
+    })
+}
+
+// ===================
 // TAURI ENTRY POINT
 // ===================
 
@@ -423,10 +468,59 @@ pub fn run() {
                 let _ = pool.open_database(&db.path);
             }
 
+            // Build the system tray menu.
+            let menu = tauri::menu::MenuBuilder::new(app)
+                .text("show_window", "Show Window")
+                .separator()
+                .text("settings", "Settings")
+                .separator()
+                .text("quit", "Quit")
+                .build()
+                .map_err(|e| format!("menu error: {e}"))?;
+
+            // Build the tray icon.
+            let icon = app.default_window_icon().cloned();
+            let mut tray_builder =
+                tauri::tray::TrayIconBuilder::with_id("main").menu(&menu).tooltip("Conductor");
+            if let Some(icon) = icon {
+                tray_builder = tray_builder.icon(icon);
+            }
+            tray_builder
+                .on_menu_event(|app, event| match event.id().as_ref() {
+                    "show_window" => {
+                        if let Some(window) = app.get_webview_window("main") {
+                            let _ = window.show();
+                            let _ = window.set_focus();
+                        }
+                    }
+                    "settings" => {
+                        let _ = app.emit("conductor:navigate", "/settings");
+                    }
+                    "quit" => {
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .build(app)
+                .map_err(|e| format!("tray error: {e}"))?;
+
             // Build the event emitter closure that forwards DB-changed events to
-            // the Tauri frontend.
+            // the Tauri frontend and updates the tray tooltip.
             let app_handle = app.handle().clone();
             let emitter = move |payload: conductor_watcher::DbChangedPayload| {
+                // Record the current timestamp in AppState.
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .ok();
+                if let Some(state) = app_handle.try_state::<AppState>() {
+                    if let Ok(mut ts) = state.last_changed_at.lock() {
+                        *ts = now;
+                    }
+                    let db_count = state.pool.get_databases_meta().len();
+                    let ts_val = state.last_changed_at.lock().ok().and_then(|g| *g);
+                    update_tray_tooltip(&app_handle, db_count, ts_val);
+                }
                 let _ = app_handle.emit("conductor:db-changed", &payload);
             };
 
@@ -451,6 +545,7 @@ pub fn run() {
                 watcher: Mutex::new(watcher),
                 config_manager: config_mgr,
                 databases: Mutex::new(databases),
+                last_changed_at: Mutex::new(None),
             });
 
             Ok(())
@@ -483,6 +578,8 @@ pub fn run() {
             clear_cache,
             get_databases,
             rescan_databases,
+            // Sync status
+            get_sync_status,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Conductor Desktop");

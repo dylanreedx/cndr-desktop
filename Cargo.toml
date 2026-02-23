@@ -17,7 +17,7 @@ authors = ["Conductor Desktop Contributors"]
 license = "MIT"
 
 [workspace.dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["tray-icon"] }
 tauri-build = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }

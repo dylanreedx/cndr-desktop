@@ -15,6 +15,7 @@
   import { createMemoryAssociationsQuery } from '$lib/query/hooks.js';
   import { RELATION_LABELS, RELATION_COLORS, MEMORY_TYPE_LABELS } from '../graph/graph-logic.js';
   import { getImportanceLevel, getImportanceColor } from '$lib/knowledge/importance.js';
+  import { groupAssociationsByRelation, resolveAssociationTargetId } from './memory-detail-logic.js';
 
   interface Props {
     memories: (AggregatedMemory | MemorySearchResult)[];
@@ -38,15 +39,7 @@
   const associations = $derived(associationsQuery.data ?? []);
 
   // Group associations by relation type
-  const associationsByRelation = $derived(() => {
-    const groups: Record<string, typeof associations> = {};
-    for (const assoc of associations) {
-      const rel = assoc.relation ?? 'related_to';
-      if (!groups[rel]) groups[rel] = [];
-      groups[rel].push(assoc);
-    }
-    return groups;
-  });
+  const associationsByRelation = $derived(() => groupAssociationsByRelation(associations));
 
   const importanceLevel = $derived(memory ? getImportanceLevel(memory._effectiveImportance) : null);
   const importanceColorClass = $derived(importanceLevel ? getImportanceColor(importanceLevel) : '');
@@ -58,6 +51,10 @@
   function resolveTargetName(targetMemoryId: string): string {
     const found = (memories as AggregatedMemory[]).find((m) => m._id === targetMemoryId);
     return found?.name ?? targetMemoryId;
+  }
+
+  function getTargetId(assoc: Parameters<typeof resolveAssociationTargetId>[0]): string {
+    return resolveAssociationTargetId(assoc, selectedId ?? '');
   }
 
   function handleOpenChange(value: boolean) {
@@ -137,7 +134,7 @@
                   </p>
                   <div class="space-y-1">
                     {#each assocs as assoc (assoc._id)}
-                      {@const targetId = assoc._targetMemoryId === selectedId ? assoc._sourceMemoryId : assoc._targetMemoryId}
+                      {@const targetId = getTargetId(assoc)}
                       <div class="flex items-center gap-2 rounded border bg-card px-2.5 py-1.5">
                         <span
                           class="inline-block h-2 w-2 shrink-0 rounded-full"

@@ -381,6 +381,11 @@ export interface MemorySearchResult extends AggregatedMemory {
   _searchMethod: string;
 }
 
+export interface SyncStatus {
+  databaseCount: number;
+  lastChangedAt: number | null;
+}
+
 export interface GlobalSearchResult {
   _entityKind: string;
   _rank: number;

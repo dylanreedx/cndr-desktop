@@ -31,6 +31,7 @@ import type {
   MemorySearchResult,
   GlobalSearchResult,
   ActivityFeedPage,
+  SyncStatus,
 } from './types.js';
 
 // ===================
@@ -146,6 +147,10 @@ class TauriBackend implements IBackend {
 
   rescanDatabases(): Promise<DatabaseConnection[]> {
     return invoke('rescan_databases');
+  }
+
+  getSyncStatus(): Promise<SyncStatus> {
+    return invoke('get_sync_status');
   }
 }
 
