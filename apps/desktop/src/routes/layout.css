@@ -164,12 +164,25 @@
 	* {
 		@apply border-border outline-ring/50;
 	}
+	html,
 	body {
 		@apply bg-background text-foreground font-sans;
 		font-size: 13px;
 		line-height: 1.5;
 		-webkit-font-smoothing: antialiased;
 		-moz-osx-font-smoothing: grayscale;
+		user-select: none;
+	}
+	p,
+	li,
+	td,
+	th,
+	pre,
+	code,
+	input,
+	textarea,
+	[contenteditable] {
+		user-select: text;
 	}
 }
 

@@ -22,6 +22,7 @@ tauri-build = { workspace = true }
 [dependencies]
 tauri = { workspace = true }
 tauri-plugin-dialog = { workspace = true }
+tauri-plugin-window-state = "2"
 serde = { workspace = true }
 serde_json = { workspace = true }
 conductor-cache = { path = "../../../crates/conductor-cache" }

@@ -450,6 +450,7 @@ fn get_sync_status(state: State<'_, AppState>) -> Result<SyncStatus, String> {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_window_state::Builder::default().build())
         .menu(|app| {
             let about_item = PredefinedMenuItem::about(app, None, None)?;
             let preferences_item = MenuItem::with_id(app, "preferences", "Preferences...", true, Some("CmdOrCtrl+,"))?;
