@@ -8,7 +8,13 @@
     setCommandPaletteSearch,
   } from '$lib/stores/command-palette.svelte.js';
   import { createGlobalSearchQuery } from '$lib/query/hooks.js';
-  import type { GlobalSearchResult } from '$lib/backend/types.js';
+  import {
+    labelForKind,
+    routeForResult,
+    displayLabel,
+    groupResultsByKind,
+    sortKinds,
+  } from '$lib/components/command-palette-utils.js';
 
   // Debounce: track the raw input value separately from the debounced query value
   let inputValue = $state('');
@@ -34,60 +40,9 @@
   const searchQuery = createGlobalSearchQuery({ query: debouncedQuery });
 
   // Group results by _entityKind
-  const groupedResults = $derived.by(() => {
-    const results = searchQuery.data ?? [];
-    const groups: Record<string, GlobalSearchResult[]> = {};
-    for (const result of results) {
-      if (!groups[result._entityKind]) {
-        groups[result._entityKind] = [];
-      }
-      groups[result._entityKind].push(result);
-    }
-    return groups;
-  });
+  const groupedResults = $derived(groupResultsByKind(searchQuery.data ?? []));
 
-  const entityKindOrder = ['project', 'feature', 'session', 'memory', 'error'];
-
-  const sortedKinds = $derived.by(() => {
-    const kinds = Object.keys(groupedResults);
-    return [
-      ...entityKindOrder.filter((k) => kinds.includes(k)),
-      ...kinds.filter((k) => !entityKindOrder.includes(k)),
-    ];
-  });
-
-  function labelForKind(kind: string): string {
-    const labels: Record<string, string> = {
-      project: 'Projects',
-      feature: 'Features',
-      session: 'Sessions',
-      memory: 'Memories',
-      error: 'Errors',
-    };
-    return labels[kind] ?? kind.charAt(0).toUpperCase() + kind.slice(1);
-  }
-
-  function routeForResult(result: GlobalSearchResult): string {
-    switch (result._entityKind) {
-      case 'project':
-        return `/projects/${encodeURIComponent(result._id)}`;
-      case 'feature':
-        return `/features/${encodeURIComponent(result._id)}`;
-      case 'session':
-        return `/projects`; // sessions shown in project context
-      case 'memory':
-        return `/memories/${encodeURIComponent(result._id)}`;
-      case 'error':
-        return `/quality`;
-      default:
-        return '/';
-    }
-  }
-
-  function displayLabel(result: GlobalSearchResult): string {
-    // Only use underscore-prefixed metadata fields — entity is unknown
-    return result._id;
-  }
+  const sortedKinds = $derived(sortKinds(Object.keys(groupedResults)));
 
   function handleSelect(result: GlobalSearchResult) {
     setCommandPaletteOpen(false);

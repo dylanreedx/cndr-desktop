@@ -8,6 +8,7 @@
     SelectTrigger,
   } from '$lib/components/ui/select/index.js';
   import MemoryCard from './MemoryCard.svelte';
+  import MemoryDetailDialog from './MemoryDetailDialog.svelte';
   import {
     SEARCH_DEBOUNCE_MS,
     ALL_MEMORY_TYPES,
@@ -187,3 +188,5 @@
     {/if}
   </div>
 </div>
+
+<MemoryDetailDialog {memories} />
