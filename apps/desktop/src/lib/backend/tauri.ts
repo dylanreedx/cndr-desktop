@@ -106,9 +106,8 @@ class TauriBackend implements IBackend {
     return invoke('get_config');
   }
 
-  // NOTE: Tauri command expects snake_case `scan_paths` key (Rust fn param name)
   createConfig(scanPaths: string[]): Promise<Config> {
-    return invoke('create_config', { scan_paths: scanPaths });
+    return invoke('create_config', { scanPaths });
   }
 
   updateScanPaths(paths: string[]): Promise<Config> {
