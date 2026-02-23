@@ -52,6 +52,7 @@ export type {
   GlobalSearchResult,
   ActivityItem,
   ActivityFeedPage,
+  SyncStatus,
 } from './types.js';
 
 import type {
@@ -85,6 +86,7 @@ import type {
   MemorySearchResult,
   GlobalSearchResult,
   ActivityFeedPage,
+  SyncStatus,
 } from './types.js';
 
 // ===================
@@ -171,4 +173,7 @@ export interface IBackend {
 
   /** Rescan all configured paths for conductor databases and reload connections. */
   rescanDatabases(): Promise<DatabaseConnection[]>;
+
+  /** Get the current sync status (database count and last change timestamp). */
+  getSyncStatus(): Promise<SyncStatus>;
 }

@@ -2,6 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 
 use conductor_cache::QueryCache;
 use conductor_config::{ConfigManager, PartialSyncConfig};
@@ -449,6 +450,30 @@ fn get_sync_status(state: State<'_, AppState>) -> Result<SyncStatus, String> {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .menu(|app| {
+            let about_item = PredefinedMenuItem::about(app, None, None)?;
+            let preferences_item = MenuItem::with_id(app, "preferences", "Preferences...", true, Some("CmdOrCtrl+,"))?;
+            let quit_item = PredefinedMenuItem::quit(app, None)?;
+            let app_submenu = Submenu::with_id_and_items(
+                app,
+                "app_menu",
+                "Conductor",
+                true,
+                &[
+                    &about_item,
+                    &PredefinedMenuItem::separator(app)?,
+                    &preferences_item,
+                    &PredefinedMenuItem::separator(app)?,
+                    &quit_item,
+                ],
+            )?;
+            Menu::with_items(app, &[&app_submenu])
+        })
+        .on_menu_event(|app, event| {
+            if event.id() == "preferences" {
+                let _ = app.emit("conductor:navigate", "/settings");
+            }
+        })
         .setup(|app| {
             // Load or create the application config.
             let config_mgr = ConfigManager::new().map_err(|e| format!("config error: {e}"))?;
