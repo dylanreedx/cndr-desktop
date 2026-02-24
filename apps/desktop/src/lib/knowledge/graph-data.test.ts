@@ -233,3 +233,53 @@ describe('buildGraphData – node count invariants', () => {
     expect(buildGraphData(memories, []).nodes).toHaveLength(5);
   });
 });
+
+// ============================================================
+// Diagnostics
+// ============================================================
+
+describe('buildGraphData – diagnostics', () => {
+  it('returns zeroed diagnostics for empty input', () => {
+    const result = buildGraphData([], []);
+    expect(result.diagnostics).toEqual({
+      inputMemoryCount: 0,
+      inputAssociationCount: 0,
+      invalidMemoryIdCount: 0,
+      droppedAssociationCount: 0,
+      validMemoryCount: 0,
+      validEdgeCount: 0,
+    });
+  });
+
+  it('counts memories with invalid IDs and excludes them from nodes', () => {
+    const valid = makeMemory({ id: 'mem-1', name: 'Valid' });
+    const invalidEmptyId = makeMemory({ id: '', name: 'Invalid Empty' });
+    const invalidWhitespaceId = makeMemory({ id: '   ', name: 'Invalid Whitespace' });
+
+    const result = buildGraphData([valid, invalidEmptyId, invalidWhitespaceId], []);
+
+    expect(result.nodes).toHaveLength(1);
+    expect(result.nodes[0].id).toBe('mem-1');
+    expect(result.diagnostics.inputMemoryCount).toBe(3);
+    expect(result.diagnostics.invalidMemoryIdCount).toBe(2);
+    expect(result.diagnostics.validMemoryCount).toBe(1);
+  });
+
+  it('counts dropped associations that cannot connect to valid nodes', () => {
+    const memories = [makeMemory({ id: 'mem-1', name: 'One' }), makeMemory({ id: '', name: 'Invalid' })];
+    const associations = [
+      makeAssociation({ id: 'a-valid', source_id: 'mem-1', target_id: 'mem-1' }),
+      makeAssociation({ id: 'a-missing-target', source_id: 'mem-1', target_id: 'ghost' }),
+      makeAssociation({ id: 'a-invalid-source', source_id: '   ', target_id: 'mem-1' }),
+      makeAssociation({ id: 'a-invalid-target', source_id: 'mem-1', target_id: '' }),
+    ];
+
+    const result = buildGraphData(memories, associations);
+
+    expect(result.edges).toHaveLength(1);
+    expect(result.edges[0].id).toBe('e-a-valid');
+    expect(result.diagnostics.inputAssociationCount).toBe(4);
+    expect(result.diagnostics.droppedAssociationCount).toBe(3);
+    expect(result.diagnostics.validEdgeCount).toBe(1);
+  });
+});

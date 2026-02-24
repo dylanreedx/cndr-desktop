@@ -43,7 +43,7 @@
   <div class="mx-auto max-w-6xl">
     <h1 class="mb-6 text-2xl font-semibold tracking-tight">Conductor Dashboard</h1>
 
-    <div class="grid gap-6 lg:grid-cols-[1fr_320px]">
+    <div class="grid gap-6 lg:grid-cols-[1fr_320px] lg:items-start">
       <!-- Left column: stats cards -->
       <div class="min-w-0">
         {#if statsQuery.isPending}
@@ -180,8 +180,8 @@
       </div>
 
       <!-- Right column: activity feed -->
-      <div class="shrink-0">
-        <div class="overflow-hidden rounded-xl border bg-card">
+      <div class="shrink-0 lg:self-start">
+        <div class="overflow-hidden rounded-xl border bg-card lg:h-[calc(100vh-8rem)]">
           <ActivityFeed />
         </div>
       </div>

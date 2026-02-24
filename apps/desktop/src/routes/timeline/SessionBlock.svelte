@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { SessionBlock } from '$lib/board/types.js';
-  import type { AggregatedMemory, ActivityItem } from '$lib/backend/types.js';
+  import type { AggregatedMemory } from '$lib/backend/types.js';
   import { Badge } from '$lib/components/ui/badge/index.js';
   import { Button } from '$lib/components/ui/button/index.js';
   import { formatDistanceToNow } from 'date-fns';
@@ -33,14 +33,6 @@
 
   const statusLabel = $derived(sessionStatusLabel(session.status));
   const statusColor = $derived(sessionStatusColorClass(session.status));
-
-  // Build activity items from commits, handoffs, errors, quality reflections
-  const activityItems = $derived<ActivityItem[]>([
-    ...block.commits.map((c) => ({ ...c, _kind: 'commit' as const })),
-    ...block.handoffs.map((h) => ({ ...h, _kind: 'handoff' as const })),
-    ...block.errors.map((e) => ({ ...e, _kind: 'feature_error' as const })),
-    ...block.qualityReflections.map((r) => ({ ...r, _kind: 'quality_reflection' as const })),
-  ]);
 
   // Filter memories that belong to this session's project
   const sessionMemories = $derived(
@@ -148,13 +140,13 @@
       {/if}
 
       <!-- Activity items row -->
-      {#if activityItems.length > 0}
+      {#if block.activityItems.length > 0}
         <div>
           <p class="mb-1.5 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
             Activity
           </p>
           <div class="flex flex-wrap gap-1.5">
-            {#each activityItems as item (item._id)}
+            {#each block.activityItems as item (item._id)}
               <ActivityItemRenderer {item} />
             {/each}
           </div>

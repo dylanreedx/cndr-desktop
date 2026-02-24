@@ -58,6 +58,24 @@ export interface GraphFilterState {
   searchQuery: string;
 }
 
+export type GraphViewState =
+  | 'loading'
+  | 'query_error'
+  | 'empty_dataset'
+  | 'empty_filtered'
+  | 'pipeline_error'
+  | 'ready';
+
+export interface GraphViewStateInput {
+  isLoading: boolean;
+  hasQueryError: boolean;
+  rawMemoryCount: number;
+  filteredMemoryCount: number;
+  graphNodeCount: number;
+  layoutNodeCount: number;
+  hasActiveFilters: boolean;
+}
+
 // ===================
 // buildGraphQueryFilters
 // ===================
@@ -112,6 +130,29 @@ export function adaptAssociations(agg: AggregatedMemoryAssociation[]): MemoryAss
     relation: a.relation,
     created_at: a.created_at,
   }));
+}
+
+export function deriveGraphViewState(input: GraphViewStateInput): GraphViewState {
+  if (input.isLoading) return 'loading';
+  if (input.hasQueryError) return 'query_error';
+
+  if (input.filteredMemoryCount === 0) {
+    if (input.rawMemoryCount === 0) {
+      return input.hasActiveFilters ? 'empty_filtered' : 'empty_dataset';
+    }
+    return 'empty_filtered';
+  }
+
+  if (input.graphNodeCount === 0 || input.layoutNodeCount === 0) {
+    return 'pipeline_error';
+  }
+
+  return 'ready';
+}
+
+export function buildRelationshipEdgeStyle(relation: string | null | undefined): string {
+  const stroke = RELATION_COLORS[relation ?? ''] ?? '#6b7280';
+  return `stroke: ${stroke}; stroke-width: 2;`;
 }
 
 // ===================

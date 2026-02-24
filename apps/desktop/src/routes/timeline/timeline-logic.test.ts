@@ -6,6 +6,7 @@ import {
   sessionDurationMs,
   buildSessionBlocks,
   sortSessionBlocks,
+  buildTimelineSections,
   buildBoardColumns,
   formatDuration,
   sessionStatusLabel,
@@ -166,6 +167,8 @@ function makeSessionBlock(overrides?: Partial<SessionBlock>): SessionBlock {
     handoffs: [],
     errors: [],
     qualityReflections: [],
+    activityItems: [],
+    anchorTimestamp: null,
     errorCount: 0,
     commitCount: 0,
     hasHandoff: false,
@@ -525,6 +528,50 @@ describe('buildSessionBlocks', () => {
     const result = buildSessionBlocks([session], [], [], [], [], []);
     expect(result[0].session).toBe(session);
   });
+
+  it('builds activityItems in chronological order with _id tie-breaker', () => {
+    const sessions = [makeSession({ _id: 'sess-1', id: 'sess-1' })];
+    const commits = [
+      makeCommit({ _id: 'c-2', _sessionId: 'sess-1', created_at: 20 }),
+      makeCommit({ _id: 'c-1', _sessionId: 'sess-1', created_at: 20 }),
+    ];
+    const handoffs = [makeHandoff({ _id: 'h-1', _sessionId: 'sess-1', created_at: 10 })];
+    const result = buildSessionBlocks(sessions, [], commits, handoffs, [], []);
+
+    expect(result[0].activityItems.map((item) => item._id)).toEqual(['h-1', 'c-1', 'c-2']);
+  });
+
+  it('uses started_at as anchorTimestamp when available', () => {
+    const sessions = [
+      makeSession({ _id: 'sess-1', id: 'sess-1', started_at: 1000, completed_at: 2000 }),
+    ];
+    const commits = [makeCommit({ _id: 'c-1', _sessionId: 'sess-1', created_at: 3000 })];
+    const result = buildSessionBlocks(sessions, [], commits, [], [], []);
+
+    expect(result[0].anchorTimestamp).toBe(1000);
+  });
+
+  it('falls back to completed_at when started_at is missing', () => {
+    const sessions = [
+      makeSession({ _id: 'sess-1', id: 'sess-1', started_at: null, completed_at: 2000 }),
+    ];
+    const result = buildSessionBlocks(sessions, [], [], [], [], []);
+
+    expect(result[0].anchorTimestamp).toBe(2000);
+  });
+
+  it('falls back to latest activity timestamp when session timestamps are missing', () => {
+    const sessions = [
+      makeSession({ _id: 'sess-1', id: 'sess-1', started_at: null, completed_at: null }),
+    ];
+    const errors = [
+      makeError({ _id: 'e-1', _sessionId: 'sess-1', created_at: 100 }),
+      makeError({ _id: 'e-2', _sessionId: 'sess-1', created_at: 300 }),
+    ];
+    const result = buildSessionBlocks(sessions, [], [], [], errors, []);
+
+    expect(result[0].anchorTimestamp).toBe(300);
+  });
 });
 
 // =============================================================================
@@ -623,6 +670,119 @@ describe('sortSessionBlocks', () => {
     ];
     expect(sortSessionBlocks(blocks, 'asc')).toHaveLength(2);
     expect(sortSessionBlocks(blocks, 'desc')).toHaveLength(2);
+  });
+
+  it('uses anchorTimestamp over session.started_at when ordering blocks', () => {
+    const blocks = [
+      makeSessionBlock({
+        session: makeSession({ _id: 's1', started_at: 1000 }),
+        anchorTimestamp: 100,
+      }),
+      makeSessionBlock({
+        session: makeSession({ _id: 's2', started_at: 200 }),
+        anchorTimestamp: 900,
+      }),
+    ];
+
+    const sorted = sortSessionBlocks(blocks, 'desc');
+
+    expect(sorted.map((block) => block.session._id)).toEqual(['s2', 's1']);
+  });
+});
+
+// =============================================================================
+// buildTimelineSections
+// =============================================================================
+
+describe('buildTimelineSections', () => {
+  const toEpochSeconds = (isoLocal: string): number =>
+    Math.floor(new Date(isoLocal).getTime() / 1000);
+
+  it('groups blocks into Today, Yesterday, date labels, and Unknown Time', () => {
+    const now = new Date('2026-02-23T12:00:00');
+    const blocks = [
+      makeSessionBlock({
+        session: makeSession({ _id: 'today', started_at: toEpochSeconds('2026-02-23T09:00:00') }),
+        anchorTimestamp: toEpochSeconds('2026-02-23T09:00:00'),
+      }),
+      makeSessionBlock({
+        session: makeSession({ _id: 'yesterday', started_at: toEpochSeconds('2026-02-22T11:00:00') }),
+        anchorTimestamp: toEpochSeconds('2026-02-22T11:00:00'),
+      }),
+      makeSessionBlock({
+        session: makeSession({ _id: 'older', started_at: toEpochSeconds('2026-02-18T13:00:00') }),
+        anchorTimestamp: toEpochSeconds('2026-02-18T13:00:00'),
+      }),
+      makeSessionBlock({
+        session: makeSession({ _id: 'unknown', started_at: null }),
+        anchorTimestamp: null,
+      }),
+    ];
+
+    const sections = buildTimelineSections(blocks, now);
+
+    expect(sections.map((section) => section.label)).toEqual([
+      'Today',
+      'Yesterday',
+      'Feb 18, 2026',
+      'Unknown Time',
+    ]);
+  });
+
+  it('orders blocks within a section from newest to oldest anchor timestamp', () => {
+    const now = new Date('2026-02-23T12:00:00');
+    const blocks = [
+      makeSessionBlock({
+        session: makeSession({ _id: 'b', started_at: toEpochSeconds('2026-02-23T08:00:00') }),
+        anchorTimestamp: toEpochSeconds('2026-02-23T08:00:00'),
+      }),
+      makeSessionBlock({
+        session: makeSession({ _id: 'a', started_at: toEpochSeconds('2026-02-23T09:00:00') }),
+        anchorTimestamp: toEpochSeconds('2026-02-23T09:00:00'),
+      }),
+    ];
+
+    const sections = buildTimelineSections(blocks, now);
+
+    expect(sections[0].blocks.map((block) => block.session._id)).toEqual(['a', 'b']);
+  });
+
+  it('uses session _id as a stable tie-breaker when anchor timestamps match', () => {
+    const now = new Date('2026-02-23T12:00:00');
+    const blocks = [
+      makeSessionBlock({
+        session: makeSession({ _id: 'b', started_at: toEpochSeconds('2026-02-23T09:00:00') }),
+        anchorTimestamp: toEpochSeconds('2026-02-23T09:00:00'),
+      }),
+      makeSessionBlock({
+        session: makeSession({ _id: 'a', started_at: toEpochSeconds('2026-02-23T09:00:00') }),
+        anchorTimestamp: toEpochSeconds('2026-02-23T09:00:00'),
+      }),
+    ];
+
+    const sections = buildTimelineSections(blocks, now);
+
+    expect(sections[0].blocks.map((block) => block.session._id)).toEqual(['a', 'b']);
+  });
+
+  it('returns empty array when there are no blocks', () => {
+    expect(buildTimelineSections([], new Date('2026-02-23T12:00:00'))).toEqual([]);
+  });
+
+  it('falls back to session.started_at when anchorTimestamp is null', () => {
+    const now = new Date('2026-02-23T12:00:00');
+    const blocks = [
+      makeSessionBlock({
+        session: makeSession({ _id: 'fallback', started_at: toEpochSeconds('2026-02-23T09:00:00') }),
+        anchorTimestamp: null,
+      }),
+    ];
+
+    const sections = buildTimelineSections(blocks, now);
+
+    expect(sections).toHaveLength(1);
+    expect(sections[0].label).toBe('Today');
+    expect(sections[0].blocks[0].session._id).toBe('fallback');
   });
 });
 

@@ -19,11 +19,9 @@
   import type { TimelineFilterState, TimelineViewMode } from '$lib/board/types.js';
   import {
     buildSessionBlocks,
-    sortSessionBlocks,
+    buildTimelineSections,
     buildBoardColumns,
     buildTimelineFilters,
-    TIMELINE_SESSIONS_LIMIT,
-    TIMELINE_ITEMS_LIMIT,
   } from './timeline-logic.js';
   import SessionListView from './SessionListView.svelte';
   import SessionBoardView from './SessionBoardView.svelte';
@@ -36,7 +34,7 @@
     selectedProject: '',
   });
 
-  let viewMode = $state<TimelineViewMode>('list');
+  let viewMode = $state<TimelineViewMode>('timeline');
 
   // ===================
   // Derived filters
@@ -127,9 +125,10 @@
     const handoffs = handoffsQuery.data ?? [];
     const errors = errorsQuery.data ?? [];
     const quality = qualityQuery.data ?? [];
-    const blocks = buildSessionBlocks(sessions, features, commits, handoffs, errors, quality);
-    return sortSessionBlocks(blocks, 'desc');
+    return buildSessionBlocks(sessions, features, commits, handoffs, errors, quality);
   });
+
+  const timelineSections = $derived.by(() => buildTimelineSections(sessionBlocks));
 
   const boardColumns = $derived.by(() => {
     const features = featuresQuery.data ?? [];
@@ -203,12 +202,12 @@
       <!-- View mode toggle -->
       <div class="flex items-center rounded-md border border-border bg-muted p-0.5">
         <Button
-          variant={viewMode === 'list' ? 'default' : 'ghost'}
+          variant={viewMode === 'timeline' ? 'default' : 'ghost'}
           size="sm"
           class="h-7 px-3 text-xs"
-          onclick={() => { viewMode = 'list'; }}
+          onclick={() => { viewMode = 'timeline'; }}
         >
-          List
+          Timeline
         </Button>
         <Button
           variant={viewMode === 'board' ? 'default' : 'ghost'}
@@ -233,8 +232,8 @@
       <!-- Error state -->
       <p class="text-destructive">Error loading timeline: {firstError}</p>
 
-    {:else if viewMode === 'list' && sessionBlocks.length === 0}
-      <!-- Empty state (list) -->
+    {:else if viewMode === 'timeline' && timelineSections.length === 0}
+      <!-- Empty state (timeline) -->
       <div class="flex min-h-48 items-center justify-center text-muted-foreground">
         No sessions found
       </div>
@@ -243,7 +242,7 @@
       <SessionBoardView columns={boardColumns} />
 
     {:else}
-      <SessionListView blocks={sessionBlocks} {memories} />
+      <SessionListView sections={timelineSections} {memories} />
     {/if}
   </div>
 </div>

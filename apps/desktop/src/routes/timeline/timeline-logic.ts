@@ -13,7 +13,13 @@ import type {
   QualityFilters,
   MemoryFilters,
 } from '$lib/backend/types.js';
-import type { SessionBlock, TimelineFilterState } from '$lib/board/types.js';
+import { differenceInCalendarDays, format as formatDate, startOfDay } from 'date-fns';
+import type {
+  SessionActivityItem,
+  SessionBlock,
+  TimelineFilterState,
+  TimelineSection,
+} from '$lib/board/types.js';
 import {
   BOARD_COLUMN_STATUSES,
   BOARD_COLUMN_TITLES,
@@ -51,6 +57,28 @@ export function safeParseJsonArray(json: string | null): string[] {
 export function sessionDurationMs(session: AggregatedSession): number | null {
   if (session.completed_at == null || session.started_at == null) return null;
   return (session.completed_at - session.started_at) * 1000;
+}
+
+function sortSessionActivityItems(items: SessionActivityItem[]): SessionActivityItem[] {
+  return [...items].sort((a, b) => {
+    if (a.created_at === b.created_at) {
+      return a._id.localeCompare(b._id);
+    }
+    return a.created_at - b.created_at;
+  });
+}
+
+function resolveAnchorTimestamp(
+  session: AggregatedSession,
+  activityItems: SessionActivityItem[]
+): number | null {
+  const latestActivityTimestamp =
+    activityItems.length > 0 ? activityItems[activityItems.length - 1].created_at : null;
+  return session.started_at ?? session.completed_at ?? latestActivityTimestamp ?? null;
+}
+
+function blockTimestamp(block: SessionBlock): number | null {
+  return block.anchorTimestamp ?? block.session.started_at;
 }
 
 // ===================
@@ -112,6 +140,15 @@ export function buildSessionBlocks(
     const sessionHandoffs = handoffsBySession.get(sid) ?? [];
     const sessionErrors = errorsBySession.get(sid) ?? [];
     const sessionReflections = reflectionsBySession.get(sid) ?? [];
+    const activityItems = sortSessionActivityItems([
+      ...sessionCommits.map((commit) => ({ ...commit, _kind: 'commit' as const })),
+      ...sessionHandoffs.map((handoff) => ({ ...handoff, _kind: 'handoff' as const })),
+      ...sessionErrors.map((error) => ({ ...error, _kind: 'feature_error' as const })),
+      ...sessionReflections.map((reflection) => ({
+        ...reflection,
+        _kind: 'quality_reflection' as const,
+      })),
+    ]);
 
     return {
       session,
@@ -120,6 +157,8 @@ export function buildSessionBlocks(
       handoffs: sessionHandoffs,
       errors: sessionErrors,
       qualityReflections: sessionReflections,
+      activityItems,
+      anchorTimestamp: resolveAnchorTimestamp(session, activityItems),
       errorCount: sessionErrors.length,
       commitCount: sessionCommits.length,
       hasHandoff: sessionHandoffs.length > 0,
@@ -131,20 +170,79 @@ export function buildSessionBlocks(
 // ===================
 // sortSessionBlocks
 // ===================
-// Sort by started_at; nulls float to end regardless of direction.
+// Sort by anchor timestamp (fallback to started_at); nulls float to end regardless of direction.
 
 export function sortSessionBlocks(
   blocks: SessionBlock[],
   direction: 'asc' | 'desc'
 ): SessionBlock[] {
   return [...blocks].sort((a, b) => {
-    const aTime = a.session.started_at;
-    const bTime = b.session.started_at;
-    if (aTime == null && bTime == null) return 0;
+    const aTime = blockTimestamp(a);
+    const bTime = blockTimestamp(b);
+    if (aTime == null && bTime == null) {
+      return a.session._id.localeCompare(b.session._id);
+    }
     if (aTime == null) return 1;
     if (bTime == null) return -1;
+    if (aTime === bTime) {
+      return a.session._id.localeCompare(b.session._id);
+    }
     return direction === 'asc' ? aTime - bTime : bTime - aTime;
   });
+}
+
+function timelineSectionLabel(dayStart: Date, now: Date): string {
+  const dayDelta = differenceInCalendarDays(startOfDay(now), dayStart);
+  if (dayDelta === 0) return 'Today';
+  if (dayDelta === 1) return 'Yesterday';
+  return formatDate(dayStart, 'MMM d, yyyy');
+}
+
+// ===================
+// buildTimelineSections
+// ===================
+// Groups blocks into time-based sections: Today, Yesterday, date labels, Unknown Time.
+
+export function buildTimelineSections(blocks: SessionBlock[], now: Date = new Date()): TimelineSection[] {
+  const sortedBlocks = sortSessionBlocks(blocks, 'desc');
+  const sectionsByDay = new Map<string, TimelineSection & { _dayStartMs: number }>();
+  const unknownBlocks: SessionBlock[] = [];
+
+  for (const block of sortedBlocks) {
+    const timestamp = blockTimestamp(block);
+    if (timestamp == null) {
+      unknownBlocks.push(block);
+      continue;
+    }
+
+    const dayStart = startOfDay(new Date(timestamp * 1000));
+    const key = formatDate(dayStart, 'yyyy-MM-dd');
+    let section = sectionsByDay.get(key);
+    if (!section) {
+      section = {
+        key,
+        label: timelineSectionLabel(dayStart, now),
+        blocks: [],
+        _dayStartMs: dayStart.getTime(),
+      };
+      sectionsByDay.set(key, section);
+    }
+    section.blocks.push(block);
+  }
+
+  const datedSections = Array.from(sectionsByDay.values())
+    .sort((a, b) => b._dayStartMs - a._dayStartMs)
+    .map(({ _dayStartMs, ...section }) => section);
+
+  if (unknownBlocks.length > 0) {
+    datedSections.push({
+      key: 'unknown',
+      label: 'Unknown Time',
+      blocks: unknownBlocks,
+    });
+  }
+
+  return datedSections;
 }
 
 // ===================

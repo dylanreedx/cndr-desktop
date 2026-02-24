@@ -21,6 +21,7 @@
     buildFeatureStatsByProject,
     type ProjectStats,
   } from './projects-logic.js';
+  import { buildProjectDetailHref } from './project-detail-logic.js';
 
   const projectsQuery = createProjectsQuery({});
   const featuresQuery = createFeaturesQuery({ includeArchived: true });
@@ -109,7 +110,12 @@
                   <!-- Project name + source alias -->
                   <TableCell>
                     <div class="flex flex-col">
-                      <span class="font-medium">{project.name}</span>
+                      <a
+                        href={buildProjectDetailHref(project._id)}
+                        class="w-fit font-medium hover:underline"
+                      >
+                        {project.name}
+                      </a>
                       <span class="text-xs text-muted-foreground">{project._sourceAlias}</span>
                     </div>
                   </TableCell>

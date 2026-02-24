@@ -17,11 +17,27 @@ export interface GraphEdge extends Edge {
   };
 }
 
+export interface GraphBuildDiagnostics {
+  inputMemoryCount: number;
+  inputAssociationCount: number;
+  invalidMemoryIdCount: number;
+  droppedAssociationCount: number;
+  validMemoryCount: number;
+  validEdgeCount: number;
+}
+
+function hasValidGraphId(id: unknown): id is string {
+  return typeof id === 'string' && id.trim().length > 0;
+}
+
 export function buildGraphData(
   memories: Memory[],
   associations: MemoryAssociation[]
-): { nodes: GraphNode[]; edges: GraphEdge[] } {
-  const nodes: GraphNode[] = memories.map((m) => ({
+): { nodes: GraphNode[]; edges: GraphEdge[]; diagnostics: GraphBuildDiagnostics } {
+  const validMemories = memories.filter((m) => hasValidGraphId(m.id));
+  const invalidMemoryIdCount = memories.length - validMemories.length;
+
+  const nodes: GraphNode[] = validMemories.map((m) => ({
     id: m.id,
     type: 'default',
     position: { x: 0, y: 0 }, // Layout handled by d3-force
@@ -33,20 +49,44 @@ export function buildGraphData(
     },
   }));
 
-  const memoryIds = new Set(memories.map((m) => m.id));
+  const memoryIds = new Set(validMemories.map((m) => m.id));
 
-  const edges: GraphEdge[] = associations
-    .filter((a) => memoryIds.has(a.source_id) && memoryIds.has(a.target_id))
-    .map((a) => ({
-      id: `e-${a.id}`,
-      source: a.source_id,
-      target: a.target_id,
+  const edges: GraphEdge[] = [];
+  let droppedAssociationCount = 0;
+
+  for (const association of associations) {
+    if (
+      !hasValidGraphId(association.source_id) ||
+      !hasValidGraphId(association.target_id) ||
+      !memoryIds.has(association.source_id) ||
+      !memoryIds.has(association.target_id)
+    ) {
+      droppedAssociationCount += 1;
+      continue;
+    }
+
+    edges.push({
+      id: hasValidGraphId(association.id)
+        ? `e-${association.id}`
+        : `e-${association.source_id}-${association.target_id}-${edges.length}`,
+      source: association.source_id,
+      target: association.target_id,
       type: 'default',
       data: {
-        association: a,
-        relationshipType: a.relation,
+        association,
+        relationshipType: association.relation,
       },
-    }));
+    });
+  }
 
-  return { nodes, edges };
+  const diagnostics: GraphBuildDiagnostics = {
+    inputMemoryCount: memories.length,
+    inputAssociationCount: associations.length,
+    invalidMemoryIdCount,
+    droppedAssociationCount,
+    validMemoryCount: nodes.length,
+    validEdgeCount: edges.length,
+  };
+
+  return { nodes, edges, diagnostics };
 }

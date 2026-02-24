@@ -9,9 +9,11 @@ import {
   buildGraphQueryFilters,
   adaptMemories,
   adaptAssociations,
+  deriveGraphViewState,
+  buildRelationshipEdgeStyle,
   importanceBorderColor,
 } from './graph-logic.js';
-import type { GraphFilterState } from './graph-logic.js';
+import type { GraphFilterState, GraphViewStateInput } from './graph-logic.js';
 import type { AggregatedMemory, AggregatedMemoryAssociation } from '$lib/backend/types.js';
 
 // =============================================================================
@@ -64,6 +66,19 @@ function makeFilterState(overrides?: Partial<GraphFilterState>): GraphFilterStat
     memoryType: '',
     minImportance: 0,
     searchQuery: '',
+    ...overrides,
+  };
+}
+
+function makeViewStateInput(overrides?: Partial<GraphViewStateInput>): GraphViewStateInput {
+  return {
+    isLoading: false,
+    hasQueryError: false,
+    rawMemoryCount: 0,
+    filteredMemoryCount: 0,
+    graphNodeCount: 0,
+    layoutNodeCount: 0,
+    hasActiveFilters: false,
     ...overrides,
   };
 }
@@ -363,7 +378,7 @@ describe('adaptMemories', () => {
   it('does not include aggregated-only fields in output', () => {
     const mem = makeAggregatedMemory();
     const result = adaptMemories([mem]);
-    const output = result[0] as Record<string, unknown>;
+    const output = result[0] as unknown as Record<string, unknown>;
     expect(output['_id']).toBeUndefined();
     expect(output['_effectiveImportance']).toBeUndefined();
     expect(output['_projectId']).toBeUndefined();
@@ -435,10 +450,123 @@ describe('adaptAssociations', () => {
   it('does not include aggregated-only fields in output', () => {
     const assoc = makeAggregatedAssociation();
     const result = adaptAssociations([assoc]);
-    const output = result[0] as Record<string, unknown>;
+    const output = result[0] as unknown as Record<string, unknown>;
     expect(output['_id']).toBeUndefined();
     expect(output['_sourceMemoryId']).toBeUndefined();
     expect(output['_targetMemoryId']).toBeUndefined();
+  });
+});
+
+// =============================================================================
+// deriveGraphViewState
+// =============================================================================
+
+describe('deriveGraphViewState', () => {
+  it('returns loading when loading is active (highest precedence)', () => {
+    const state = deriveGraphViewState(
+      makeViewStateInput({
+        isLoading: true,
+        hasQueryError: true,
+        rawMemoryCount: 10,
+        filteredMemoryCount: 10,
+        graphNodeCount: 10,
+        layoutNodeCount: 10,
+      })
+    );
+    expect(state).toBe('loading');
+  });
+
+  it('returns query_error when not loading and query failed', () => {
+    const state = deriveGraphViewState(
+      makeViewStateInput({
+        hasQueryError: true,
+        rawMemoryCount: 10,
+        filteredMemoryCount: 10,
+        graphNodeCount: 10,
+        layoutNodeCount: 10,
+      })
+    );
+    expect(state).toBe('query_error');
+  });
+
+  it('returns empty_dataset when no memories and no active filters', () => {
+    const state = deriveGraphViewState(makeViewStateInput());
+    expect(state).toBe('empty_dataset');
+  });
+
+  it('returns empty_filtered when no memories and filters are active', () => {
+    const state = deriveGraphViewState(
+      makeViewStateInput({
+        hasActiveFilters: true,
+      })
+    );
+    expect(state).toBe('empty_filtered');
+  });
+
+  it('returns empty_filtered when search/filter removes all memories from a non-empty raw set', () => {
+    const state = deriveGraphViewState(
+      makeViewStateInput({
+        rawMemoryCount: 8,
+        filteredMemoryCount: 0,
+        hasActiveFilters: true,
+      })
+    );
+    expect(state).toBe('empty_filtered');
+  });
+
+  it('returns pipeline_error when memories exist but graph nodes collapse to zero', () => {
+    const state = deriveGraphViewState(
+      makeViewStateInput({
+        rawMemoryCount: 3,
+        filteredMemoryCount: 3,
+        graphNodeCount: 0,
+        layoutNodeCount: 0,
+      })
+    );
+    expect(state).toBe('pipeline_error');
+  });
+
+  it('returns pipeline_error when layout nodes collapse to zero', () => {
+    const state = deriveGraphViewState(
+      makeViewStateInput({
+        rawMemoryCount: 3,
+        filteredMemoryCount: 3,
+        graphNodeCount: 3,
+        layoutNodeCount: 0,
+      })
+    );
+    expect(state).toBe('pipeline_error');
+  });
+
+  it('returns ready when graph has renderable nodes and no loading/errors', () => {
+    const state = deriveGraphViewState(
+      makeViewStateInput({
+        rawMemoryCount: 5,
+        filteredMemoryCount: 5,
+        graphNodeCount: 5,
+        layoutNodeCount: 5,
+      })
+    );
+    expect(state).toBe('ready');
+  });
+});
+
+// =============================================================================
+// buildRelationshipEdgeStyle
+// =============================================================================
+
+describe('buildRelationshipEdgeStyle', () => {
+  it('returns a style string for known relations', () => {
+    expect(buildRelationshipEdgeStyle('updates')).toBe('stroke: #3b82f6; stroke-width: 2;');
+    expect(buildRelationshipEdgeStyle('contradicts')).toBe('stroke: #ef4444; stroke-width: 2;');
+    expect(buildRelationshipEdgeStyle('related_to')).toBe('stroke: #8b5cf6; stroke-width: 2;');
+    expect(buildRelationshipEdgeStyle('part_of')).toBe('stroke: #10b981; stroke-width: 2;');
+  });
+
+  it('falls back to neutral color when relation is unknown or missing', () => {
+    expect(buildRelationshipEdgeStyle('unknown')).toBe('stroke: #6b7280; stroke-width: 2;');
+    expect(buildRelationshipEdgeStyle(undefined)).toBe('stroke: #6b7280; stroke-width: 2;');
+    expect(buildRelationshipEdgeStyle(null)).toBe('stroke: #6b7280; stroke-width: 2;');
   });
 });
 

@@ -1,6 +1,6 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::types::ToSql;
+use rusqlite::{OptionalExtension, types::ToSql};
 
 use std::collections::HashMap;
 
@@ -34,6 +34,16 @@ fn build_where(conditions: &[String]) -> String {
     } else {
         format!(" WHERE {}", conditions.join(" AND "))
     }
+}
+
+fn table_has_column(conn: &rusqlite::Connection, table: &str, column: &str) -> DbResult<bool> {
+    // table names are internal constants from this module, not user input
+    let sql = format!("SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1 LIMIT 1");
+    let exists = conn
+        .query_row(&sql, rusqlite::params![column], |_| Ok(()))
+        .optional()?
+        .is_some();
+    Ok(exists)
 }
 
 fn extract_local_id<'a>(composite: &'a str, alias: &str) -> Option<&'a str> {
@@ -281,18 +291,24 @@ pub fn query_features(
         }
 
         let where_clause = build_where(&conditions);
-        let mut sql = format!(
-            "SELECT id, project_id, category, phase, description, steps, depends_on, status, priority, attempt_count, last_error, updated_at, session_id, commit_hash, archive_reason FROM features{where_clause}"
-        );
-
-        if let Some(limit) = filters.limit {
-            sql.push_str(&format!(" LIMIT {limit}"));
-            if let Some(offset) = filters.offset {
-                sql.push_str(&format!(" OFFSET {offset}"));
-            }
-        }
 
         db.with_conn(|conn| {
+            let archive_reason_expr = if table_has_column(conn, "features", "archive_reason")? {
+                "archive_reason"
+            } else {
+                "NULL AS archive_reason"
+            };
+            let mut sql = format!(
+                "SELECT id, project_id, category, phase, description, steps, depends_on, status, priority, attempt_count, last_error, updated_at, session_id, commit_hash, {archive_reason_expr} FROM features{where_clause}"
+            );
+
+            if let Some(limit) = filters.limit {
+                sql.push_str(&format!(" LIMIT {limit}"));
+                if let Some(offset) = filters.offset {
+                    sql.push_str(&format!(" OFFSET {offset}"));
+                }
+            }
+
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(
                 rusqlite::params_from_iter(params.iter().map(|p| p.as_ref())),
@@ -531,6 +547,8 @@ pub fn query_memories(
         }
 
         let is_v2 = db.schema_version == SchemaVersion::V2;
+        let has_memory_importance =
+            db.with_conn(|conn| table_has_column(conn, "memories", "importance"))?;
 
         let mut conditions: Vec<String> = Vec::new();
         let mut params: Vec<Box<dyn ToSql>> = Vec::new();
@@ -551,8 +569,13 @@ pub fn query_memories(
             }
 
             if let Some(min_imp) = filters.min_importance {
-                conditions.push("importance >= ?".to_string());
-                params.push(Box::new(min_imp));
+                if has_memory_importance {
+                    conditions.push("importance >= ?".to_string());
+                    params.push(Box::new(min_imp));
+                } else if min_imp > 0.5 {
+                    // Legacy DBs without `importance` effectively default to 0.5
+                    conditions.push("1 = 0".to_string());
+                }
             }
 
             if let Some(ref tags) = filters.tags {
@@ -565,25 +588,40 @@ pub fn query_memories(
         } else {
             // V1: importance stored as integer (0-10), scale min_importance
             if let Some(min_imp) = filters.min_importance {
-                let min_int = (min_imp * 10.0) as i64;
-                conditions.push("importance >= ?".to_string());
-                params.push(Box::new(min_int));
+                if has_memory_importance {
+                    let min_int = (min_imp * 10.0) as i64;
+                    conditions.push("importance >= ?".to_string());
+                    params.push(Box::new(min_int));
+                } else if min_imp > 0.5 {
+                    // Legacy DBs without `importance` effectively default to 0.5
+                    conditions.push("1 = 0".to_string());
+                }
             }
         }
 
         let where_clause = build_where(&conditions);
 
         let (sql, row_is_v2) = if is_v2 {
+            let importance_expr = if has_memory_importance {
+                "importance"
+            } else {
+                "0.5 AS importance"
+            };
             (
                 format!(
-                    "SELECT id, project_id, name, content, tags, memory_type, importance, access_count, created_at, last_accessed_at FROM memories{where_clause}"
+                    "SELECT id, project_id, name, content, tags, memory_type, {importance_expr}, access_count, created_at, last_accessed_at FROM memories{where_clause}"
                 ),
                 true,
             )
         } else {
+            let importance_expr = if has_memory_importance {
+                "importance"
+            } else {
+                "NULL AS importance"
+            };
             (
                 format!(
-                    "SELECT id, project_id, name, content, importance FROM memories{where_clause}"
+                    "SELECT id, project_id, name, content, {importance_expr} FROM memories{where_clause}"
                 ),
                 false,
             )
@@ -822,6 +860,7 @@ fn like_search(
     let pattern = format!("%{}%", filters.query);
 
     if is_v2 {
+        let has_memory_importance = db.with_conn(|conn| table_has_column(conn, "memories", "importance"))?;
         let mut conditions = vec!["(name LIKE ? OR content LIKE ?)".to_string()];
         let mut params: Vec<Box<dyn ToSql>> = vec![
             Box::new(pattern.clone()),
@@ -834,8 +873,13 @@ fn like_search(
         }
 
         let where_clause = build_where(&conditions);
+        let importance_expr = if has_memory_importance {
+            "importance"
+        } else {
+            "0.5 AS importance"
+        };
         let mut sql = format!(
-            "SELECT id, project_id, name, content, tags, memory_type, importance, \
+            "SELECT id, project_id, name, content, tags, memory_type, {importance_expr}, \
              access_count, created_at, last_accessed_at FROM memories{where_clause}"
         );
         if let Some(limit) = filters.limit {
@@ -899,6 +943,7 @@ fn like_search(
         })?;
     } else {
         // V1: only id, project_id, name, content, importance (integer)
+        let has_memory_importance = db.with_conn(|conn| table_has_column(conn, "memories", "importance"))?;
         let mut conditions = vec!["(name LIKE ? OR content LIKE ?)".to_string()];
         let mut params: Vec<Box<dyn ToSql>> = vec![
             Box::new(pattern.clone()),
@@ -911,8 +956,13 @@ fn like_search(
         }
 
         let where_clause = build_where(&conditions);
+        let importance_expr = if has_memory_importance {
+            "importance"
+        } else {
+            "NULL AS importance"
+        };
         let mut sql = format!(
-            "SELECT id, project_id, name, content, importance FROM memories{where_clause}"
+            "SELECT id, project_id, name, content, {importance_expr} FROM memories{where_clause}"
         );
         if let Some(limit) = filters.limit {
             sql.push_str(&format!(" LIMIT {limit}"));
@@ -1172,7 +1222,7 @@ pub fn query_handoffs(
                 |row| {
                     let id: String = row.get(0)?;
                     let project_id: String = row.get(1)?;
-                    let session_id: String = row.get(2)?;
+                    let session_id: Option<String> = row.get(2)?;
                     let current_task: Option<String> = row.get(3)?;
                     let next_steps: Option<String> = row.get(4)?;
                     let blockers: Option<String> = row.get(5)?;
@@ -1194,20 +1244,23 @@ pub fn query_handoffs(
             )?;
 
             for row in rows {
-                let (
-                    id,
-                    project_id,
-                    session_id,
-                    current_task,
-                    next_steps,
-                    blockers,
-                    files_modified,
-                    git_commit,
-                    created_at,
-                ) = row?;
-                let meta_id = make_composite_id(alias, &id);
-                let agg_project_id = make_composite_id(alias, &project_id);
-                let agg_session_id = make_composite_id(alias, &session_id);
+                    let (
+                        id,
+                        project_id,
+                        session_id,
+                        current_task,
+                        next_steps,
+                        blockers,
+                        files_modified,
+                        git_commit,
+                        created_at,
+                    ) = row?;
+                    let Some(session_id) = session_id else {
+                        continue;
+                    };
+                    let meta_id = make_composite_id(alias, &id);
+                    let agg_project_id = make_composite_id(alias, &project_id);
+                    let agg_session_id = make_composite_id(alias, &session_id);
                 results.push(AggregatedHandoff {
                     id,
                     project_id,
@@ -1298,7 +1351,7 @@ pub fn query_commits(
                 |row| {
                     let id: String = row.get(0)?;
                     let feature_id: String = row.get(1)?;
-                    let session_id: String = row.get(2)?;
+                    let session_id: Option<String> = row.get(2)?;
                     let commit_hash: String = row.get(3)?;
                     let message: Option<String> = row.get(4)?;
                     let files_changed: Option<String> = row.get(5)?;
@@ -1316,8 +1369,19 @@ pub fn query_commits(
             )?;
 
             for row in rows {
-                let (id, feature_id, session_id, commit_hash, message, files_changed, created_at) =
+                let (
+                    id,
+                    feature_id,
+                    session_id,
+                    commit_hash,
+                    message,
+                    files_changed,
+                    created_at,
+                ) =
                     row?;
+                let Some(session_id) = session_id else {
+                    continue;
+                };
                 let meta_id = make_composite_id(alias, &id);
                 let agg_feature_id = make_composite_id(alias, &feature_id);
                 let agg_session_id = make_composite_id(alias, &session_id);
@@ -1414,7 +1478,7 @@ pub fn query_feature_errors(
                 |row| {
                     let id: String = row.get(0)?;
                     let feature_id: String = row.get(1)?;
-                    let session_id: String = row.get(2)?;
+                    let session_id: Option<String> = row.get(2)?;
                     let error: String = row.get(3)?;
                     let error_type_str: String = row.get(4)?;
                     let stack_trace: Option<String> = row.get(5)?;
@@ -1434,19 +1498,22 @@ pub fn query_feature_errors(
             )?;
 
             for row in rows {
-                let (
-                    id,
-                    feature_id,
-                    session_id,
-                    error,
-                    error_type_str,
-                    stack_trace,
-                    attempt_number,
-                    created_at,
-                ) = row?;
-                let meta_id = make_composite_id(alias, &id);
-                let agg_feature_id = make_composite_id(alias, &feature_id);
-                let agg_session_id = make_composite_id(alias, &session_id);
+                    let (
+                        id,
+                        feature_id,
+                        session_id,
+                        error,
+                        error_type_str,
+                        stack_trace,
+                        attempt_number,
+                        created_at,
+                    ) = row?;
+                    let Some(session_id) = session_id else {
+                        continue;
+                    };
+                    let meta_id = make_composite_id(alias, &id);
+                    let agg_feature_id = make_composite_id(alias, &feature_id);
+                    let agg_session_id = make_composite_id(alias, &session_id);
                 results.push(AggregatedFeatureError {
                     id,
                     feature_id,
@@ -1688,8 +1755,11 @@ pub fn query_stats(pool: &ConnectionPool) -> DbResult<DashboardStats> {
             total_memories += db_memory_count;
 
             if is_v2 {
+                let has_memory_type = table_has_column(conn, "memories", "memory_type")?;
+                let has_memory_importance = table_has_column(conn, "memories", "importance")?;
+
                 // Memories by type (V2)
-                {
+                if has_memory_type {
                     let mut stmt = conn
                         .prepare("SELECT memory_type, COUNT(*) FROM memories GROUP BY memory_type")?;
                     let rows = stmt.query_map([], |row| {
@@ -1701,20 +1771,27 @@ pub fn query_stats(pool: &ConnectionPool) -> DbResult<DashboardStats> {
                         let (mt, cnt) = row?;
                         *memories_by_type.entry(mt).or_insert(0) += cnt;
                     }
+                } else {
+                    *memories_by_type.entry("general".to_string()).or_insert(0) += db_memory_count;
                 }
 
                 // Importance stats (V2)
-                let (cnt, sum): (i64, f64) = conn.query_row(
-                    "SELECT COUNT(*), COALESCE(SUM(importance), 0.0) FROM memories",
-                    [],
-                    |row| {
-                        let cnt: i64 = row.get(0)?;
-                        let sum: f64 = row.get(1)?;
-                        Ok((cnt, sum))
-                    },
-                )?;
-                importance_count += cnt;
-                importance_sum += sum;
+                if has_memory_importance {
+                    let (cnt, sum): (i64, f64) = conn.query_row(
+                        "SELECT COUNT(*), COALESCE(SUM(importance), 0.0) FROM memories",
+                        [],
+                        |row| {
+                            let cnt: i64 = row.get(0)?;
+                            let sum: f64 = row.get(1)?;
+                            Ok((cnt, sum))
+                        },
+                    )?;
+                    importance_count += cnt;
+                    importance_sum += sum;
+                } else {
+                    importance_count += db_memory_count;
+                    importance_sum += db_memory_count as f64 * 0.5;
+                }
 
                 // Memory associations (V2)
                 let count: i64 = conn.query_row(
@@ -1728,18 +1805,23 @@ pub fn query_stats(pool: &ConnectionPool) -> DbResult<DashboardStats> {
                 *memories_by_type.entry("general".to_string()).or_insert(0) += db_memory_count;
 
                 // V1: importance stored as integer (0-10), normalize by /10.0; NULL treated as 0.5
-                let mut stmt = conn.prepare(
-                    "SELECT COUNT(importance), COALESCE(SUM(importance), 0) FROM memories",
-                )?;
-                let (cnt, raw_sum): (i64, i64) = stmt.query_row([], |row| {
-                    let cnt: i64 = row.get(0)?;
-                    let sum: i64 = row.get(1)?;
-                    Ok((cnt, sum))
-                })?;
-                // Memories with NULL importance are legacy — treat as 0.5 each
-                let null_count = db_memory_count - cnt;
+                let has_memory_importance = table_has_column(conn, "memories", "importance")?;
                 importance_count += db_memory_count;
-                importance_sum += raw_sum as f64 / 10.0 + null_count as f64 * 0.5;
+                if has_memory_importance {
+                    let mut stmt = conn.prepare(
+                        "SELECT COUNT(importance), COALESCE(SUM(importance), 0) FROM memories",
+                    )?;
+                    let (cnt, raw_sum): (i64, i64) = stmt.query_row([], |row| {
+                        let cnt: i64 = row.get(0)?;
+                        let sum: i64 = row.get(1)?;
+                        Ok((cnt, sum))
+                    })?;
+                    // Memories with NULL importance are legacy — treat as 0.5 each
+                    let null_count = db_memory_count - cnt;
+                    importance_sum += raw_sum as f64 / 10.0 + null_count as f64 * 0.5;
+                } else {
+                    importance_sum += db_memory_count as f64 * 0.5;
+                }
             }
 
             // Unresolved quality issues
@@ -1851,16 +1933,21 @@ fn search_features_in_db(
     limit: i64,
 ) -> DbResult<Vec<GlobalSearchResult>> {
     let pattern = format!("%{query}%");
-    let sql = format!(
-        "SELECT id, project_id, category, phase, description, steps, depends_on, status, \
-         priority, attempt_count, last_error, updated_at, session_id, commit_hash, archive_reason \
-         FROM features \
-         WHERE description LIKE ? OR category LIKE ? \
-         LIMIT {limit}"
-    );
 
     let mut results = Vec::new();
     db.with_conn(|conn| {
+        let archive_reason_expr = if table_has_column(conn, "features", "archive_reason")? {
+            "archive_reason"
+        } else {
+            "NULL AS archive_reason"
+        };
+        let sql = format!(
+            "SELECT id, project_id, category, phase, description, steps, depends_on, status, \
+             priority, attempt_count, last_error, updated_at, session_id, commit_hash, {archive_reason_expr} \
+             FROM features \
+             WHERE description LIKE ? OR category LIKE ? \
+             LIMIT {limit}"
+        );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params![pattern, pattern], |row| {
             let id: String = row.get(0)?;
@@ -2041,7 +2128,7 @@ fn search_errors_in_db(
         let rows = stmt.query_map(rusqlite::params![pattern, pattern], |row| {
             let id: String = row.get(0)?;
             let feature_id: String = row.get(1)?;
-            let session_id: String = row.get(2)?;
+            let session_id: Option<String> = row.get(2)?;
             let error: String = row.get(3)?;
             let error_type_str: String = row.get(4)?;
             let stack_trace: Option<String> = row.get(5)?;
@@ -2058,6 +2145,9 @@ fn search_errors_in_db(
                 id, feature_id, session_id, error, error_type_str, stack_trace, attempt_number,
                 created_at,
             ) = row?;
+            let Some(session_id) = session_id else {
+                continue;
+            };
             let meta_id = make_composite_id(alias, &id);
             let agg_feature_id = make_composite_id(alias, &feature_id);
             let agg_session_id = make_composite_id(alias, &session_id);
@@ -2267,7 +2357,7 @@ fn collect_commits_for_feed(
             |row| {
                 let id: String = row.get(0)?;
                 let feature_id: String = row.get(1)?;
-                let session_id: String = row.get(2)?;
+                let session_id: Option<String> = row.get(2)?;
                 let commit_hash: String = row.get(3)?;
                 let message: Option<String> = row.get(4)?;
                 let files_changed: Option<String> = row.get(5)?;
@@ -2276,8 +2366,19 @@ fn collect_commits_for_feed(
             },
         )?;
         for row in rows {
-            let (id, feature_id, session_id, commit_hash, message, files_changed, created_at) =
+            let (
+                id,
+                feature_id,
+                session_id,
+                commit_hash,
+                message,
+                files_changed,
+                created_at,
+            ) =
                 row?;
+            let Some(session_id) = session_id else {
+                continue;
+            };
             let meta_id = make_composite_id(alias, &id);
             let agg_feature_id = make_composite_id(alias, &feature_id);
             let agg_session_id = make_composite_id(alias, &session_id);
@@ -2346,7 +2447,7 @@ fn collect_handoffs_for_feed(
             |row| {
                 let id: String = row.get(0)?;
                 let project_id: String = row.get(1)?;
-                let session_id: String = row.get(2)?;
+                let session_id: Option<String> = row.get(2)?;
                 let current_task: Option<String> = row.get(3)?;
                 let next_steps: Option<String> = row.get(4)?;
                 let blockers: Option<String> = row.get(5)?;
@@ -2364,6 +2465,9 @@ fn collect_handoffs_for_feed(
                 id, project_id, session_id, current_task, next_steps, blockers,
                 files_modified, git_commit, created_at,
             ) = row?;
+            let Some(session_id) = session_id else {
+                continue;
+            };
             let meta_id = make_composite_id(alias, &id);
             let agg_project_id = make_composite_id(alias, &project_id);
             let agg_session_id = make_composite_id(alias, &session_id);
@@ -2441,7 +2545,7 @@ fn collect_feature_errors_for_feed(
             |row| {
                 let id: String = row.get(0)?;
                 let feature_id: String = row.get(1)?;
-                let session_id: String = row.get(2)?;
+                let session_id: Option<String> = row.get(2)?;
                 let error: String = row.get(3)?;
                 let error_type_str: String = row.get(4)?;
                 let stack_trace: Option<String> = row.get(5)?;
@@ -2458,6 +2562,9 @@ fn collect_feature_errors_for_feed(
                 id, feature_id, session_id, error, error_type_str, stack_trace,
                 attempt_number, created_at,
             ) = row?;
+            let Some(session_id) = session_id else {
+                continue;
+            };
             let meta_id = make_composite_id(alias, &id);
             let agg_feature_id = make_composite_id(alias, &feature_id);
             let agg_session_id = make_composite_id(alias, &session_id);
@@ -2722,16 +2829,21 @@ fn collect_features_for_feed(
     }
 
     let where_clause = build_where(&conditions);
-    let sql = format!(
-        "SELECT id, project_id, category, phase, description, steps, depends_on, status, \
-         priority, attempt_count, last_error, updated_at, session_id, commit_hash, archive_reason \
-         FROM features{where_clause} \
-         ORDER BY updated_at DESC, id ASC \
-         LIMIT {fetch_limit}"
-    );
 
     let mut results = Vec::new();
     db.with_conn(|conn| {
+        let archive_reason_expr = if table_has_column(conn, "features", "archive_reason")? {
+            "archive_reason"
+        } else {
+            "NULL AS archive_reason"
+        };
+        let sql = format!(
+            "SELECT id, project_id, category, phase, description, steps, depends_on, status, \
+             priority, attempt_count, last_error, updated_at, session_id, commit_hash, {archive_reason_expr} \
+             FROM features{where_clause} \
+             ORDER BY updated_at DESC, id ASC \
+             LIMIT {fetch_limit}"
+        );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(
             rusqlite::params_from_iter(params.iter().map(|p| p.as_ref())),
@@ -3012,7 +3124,7 @@ mod tests {
             CREATE TABLE handoffs (
                 id TEXT PRIMARY KEY,
                 project_id TEXT NOT NULL,
-                session_id TEXT NOT NULL,
+                session_id TEXT,
                 current_task TEXT,
                 next_steps TEXT,
                 blockers TEXT,
@@ -3023,7 +3135,7 @@ mod tests {
             CREATE TABLE commits (
                 id TEXT PRIMARY KEY,
                 feature_id TEXT NOT NULL,
-                session_id TEXT NOT NULL,
+                session_id TEXT,
                 commit_hash TEXT NOT NULL,
                 message TEXT,
                 files_changed TEXT,
@@ -3032,7 +3144,7 @@ mod tests {
             CREATE TABLE feature_errors (
                 id TEXT PRIMARY KEY,
                 feature_id TEXT NOT NULL,
-                session_id TEXT NOT NULL,
+                session_id TEXT,
                 error TEXT NOT NULL DEFAULT '',
                 error_type TEXT NOT NULL DEFAULT 'other',
                 stack_trace TEXT,
@@ -3115,7 +3227,7 @@ mod tests {
             CREATE TABLE handoffs (
                 id TEXT PRIMARY KEY,
                 project_id TEXT NOT NULL,
-                session_id TEXT NOT NULL,
+                session_id TEXT,
                 current_task TEXT,
                 next_steps TEXT,
                 blockers TEXT,
@@ -3126,7 +3238,7 @@ mod tests {
             CREATE TABLE commits (
                 id TEXT PRIMARY KEY,
                 feature_id TEXT NOT NULL,
-                session_id TEXT NOT NULL,
+                session_id TEXT,
                 commit_hash TEXT NOT NULL,
                 message TEXT,
                 files_changed TEXT,
@@ -3135,7 +3247,108 @@ mod tests {
             CREATE TABLE feature_errors (
                 id TEXT PRIMARY KEY,
                 feature_id TEXT NOT NULL,
-                session_id TEXT NOT NULL,
+                session_id TEXT,
+                error TEXT NOT NULL DEFAULT '',
+                error_type TEXT NOT NULL DEFAULT 'other',
+                stack_trace TEXT,
+                attempt_number INTEGER NOT NULL DEFAULT 1,
+                created_at INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE quality_reflections (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                feature_id TEXT,
+                session_id TEXT,
+                handoff_id TEXT,
+                reflection_type TEXT NOT NULL DEFAULT 'feature_complete',
+                shortcuts_taken TEXT,
+                tests_skipped TEXT,
+                tests_removed TEXT,
+                known_limitations TEXT,
+                deferred_work TEXT,
+                technical_debt TEXT,
+                resolved INTEGER NOT NULL DEFAULT 0,
+                resolved_at INTEGER,
+                resolved_notes TEXT,
+                created_at INTEGER NOT NULL DEFAULT 0
+            );
+            ",
+        )
+        .unwrap();
+        f
+    }
+
+    /// Create a pre-v1 legacy DB: no features.archive_reason and no memories.importance.
+    fn create_pre_v1_db() -> NamedTempFile {
+        let f = NamedTempFile::new().unwrap();
+        let conn = Connection::open(f.path()).unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE projects (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                project_type TEXT NOT NULL DEFAULT 'rust',
+                workspace_path TEXT,
+                depends_on TEXT,
+                ready_threshold INTEGER NOT NULL DEFAULT 2,
+                created_at INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                session_number INTEGER NOT NULL DEFAULT 1,
+                status TEXT NOT NULL DEFAULT 'pending',
+                is_initializer INTEGER NOT NULL DEFAULT 0,
+                started_at INTEGER,
+                completed_at INTEGER,
+                progress_notes TEXT
+            );
+            CREATE TABLE features (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                category TEXT NOT NULL DEFAULT 'general',
+                phase INTEGER NOT NULL DEFAULT 1,
+                description TEXT NOT NULL DEFAULT '',
+                steps TEXT,
+                depends_on TEXT,
+                status TEXT NOT NULL DEFAULT 'pending',
+                priority INTEGER NOT NULL DEFAULT 0,
+                attempt_count INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
+                updated_at INTEGER,
+                session_id TEXT,
+                commit_hash TEXT
+            );
+            CREATE TABLE memories (
+                id TEXT PRIMARY KEY,
+                project_id TEXT,
+                name TEXT NOT NULL,
+                content TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE handoffs (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                session_id TEXT,
+                current_task TEXT,
+                next_steps TEXT,
+                blockers TEXT,
+                files_modified TEXT,
+                git_commit TEXT,
+                created_at INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE commits (
+                id TEXT PRIMARY KEY,
+                feature_id TEXT NOT NULL,
+                session_id TEXT,
+                commit_hash TEXT NOT NULL,
+                message TEXT,
+                files_changed TEXT,
+                created_at INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE feature_errors (
+                id TEXT PRIMARY KEY,
+                feature_id TEXT NOT NULL,
+                session_id TEXT,
                 error TEXT NOT NULL DEFAULT '',
                 error_type TEXT NOT NULL DEFAULT 'other',
                 stack_trace TEXT,
@@ -3225,6 +3438,14 @@ mod tests {
         conn.execute(
             "INSERT INTO memories (id, project_id, name, content, importance) VALUES (?1, ?2, ?3, 'content', ?4)",
             rusqlite::params![id, project_id, name, importance],
+        )
+        .unwrap();
+    }
+
+    fn insert_memory_pre_v1(conn: &Connection, id: &str, project_id: Option<&str>, name: &str) {
+        conn.execute(
+            "INSERT INTO memories (id, project_id, name, content) VALUES (?1, ?2, ?3, 'content')",
+            rusqlite::params![id, project_id, name],
         )
         .unwrap();
     }
@@ -3699,6 +3920,20 @@ mod tests {
         assert_eq!(results.len(), 3);
     }
 
+    #[test]
+    fn query_features_pre_v1_without_archive_reason_column() {
+        let db = create_pre_v1_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            insert_feature(conn, "f1", "p1", "pending");
+        });
+        let pool = open_pool(&db);
+        let results = query_features(&pool, &FeatureFilters::default()).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, "f1");
+        assert!(results[0].archive_reason.is_none());
+    }
+
     // =========================================================
     // QUERY_SESSIONS TESTS
     // =========================================================
@@ -3967,6 +4202,35 @@ mod tests {
         let results = query_memories(&pool, &filters).unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].id, "m2");
+    }
+
+    #[test]
+    fn query_memories_pre_v1_without_importance_defaults_to_legacy_half() {
+        let db = create_pre_v1_db();
+        with_write_conn(&db, |conn| {
+            insert_memory_pre_v1(conn, "m1", None, "legacy");
+        });
+        let pool = open_pool(&db);
+        let results = query_memories(&pool, &MemoryFilters::default()).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, "m1");
+        assert!(results[0].is_legacy);
+        assert!((results[0].importance - 0.5).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn query_memories_pre_v1_min_importance_above_half_returns_none() {
+        let db = create_pre_v1_db();
+        with_write_conn(&db, |conn| {
+            insert_memory_pre_v1(conn, "m1", None, "legacy");
+        });
+        let pool = open_pool(&db);
+        let filters = MemoryFilters {
+            min_importance: Some(0.8),
+            ..Default::default()
+        };
+        let results = query_memories(&pool, &filters).unwrap();
+        assert!(results.is_empty());
     }
 
     // =========================================================
@@ -4746,6 +5010,20 @@ mod tests {
         // avg = (0.4 + 0.6) / 2 = 0.5
         assert!((stats.avg_importance - 0.5).abs() < 1e-9,
             "avg_importance: {}", stats.avg_importance);
+    }
+
+    #[test]
+    fn query_stats_pre_v1_without_importance_uses_default_half() {
+        let db = create_pre_v1_db();
+        with_write_conn(&db, |conn| {
+            insert_memory_pre_v1(conn, "m1", None, "legacy-1");
+            insert_memory_pre_v1(conn, "m2", None, "legacy-2");
+        });
+        let pool = open_pool(&db);
+        let stats = query_stats(&pool).unwrap();
+
+        assert_eq!(stats.total_memories, 2);
+        assert!((stats.avg_importance - 0.5).abs() < 1e-9);
     }
 
     // --- Multi-DB tests ---
@@ -6145,6 +6423,25 @@ mod tests {
         assert!(!page.items.is_empty(), "Expected commits in feed");
         let found = page.items.iter().any(|item| matches!(item, ActivityItem::Commit(_)));
         assert!(found, "No Commit item in feed");
+    }
+
+    #[test]
+    fn query_activity_feed_skips_rows_with_null_session_id() {
+        let db = create_pre_v1_db();
+        with_write_conn(&db, |conn| {
+            insert_project(conn, "p1", "Project", "rust");
+            conn.execute(
+                "INSERT INTO handoffs (id, project_id, session_id, created_at) VALUES ('h-null', 'p1', NULL, 1000)",
+                [],
+            )
+            .unwrap();
+        });
+        let pool = open_pool(&db);
+        let page = query_activity_feed(&pool, &ActivityFeedFilters::default()).unwrap();
+        let found_null_handoff = page.items.iter().any(|item| {
+            matches!(item, ActivityItem::Handoff(h) if h.id == "h-null")
+        });
+        assert!(!found_null_handoff, "NULL-session handoff should be skipped");
     }
 
     #[test]
