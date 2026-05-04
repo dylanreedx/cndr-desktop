@@ -9,7 +9,7 @@ use rusqlite::{Connection, OpenFlags};
 
 use conductor_core::DatabaseConnection;
 use crate::error::{DbError, DbResult};
-use crate::schema::{SchemaVersion, detect_schema_version, is_valid_conductor_db};
+use crate::schema::{FeatureTableColumns, MemoryTableColumns, SchemaVersion, detect_feature_columns, detect_memory_columns, detect_schema_version, is_valid_conductor_db};
 
 pub struct DbConnection {
     conn: Mutex<Connection>,
@@ -19,6 +19,8 @@ pub struct DbConnection {
     pub project_count: i64,
     pub is_valid: bool,
     pub schema_version: SchemaVersion,
+    pub feature_columns: FeatureTableColumns,
+    pub memory_columns: MemoryTableColumns,
 }
 
 impl DbConnection {
@@ -91,13 +93,15 @@ impl ConnectionPool {
         // Validate
         let is_valid = is_valid_conductor_db(&conn)?;
 
-        let (schema_version, project_count) = if is_valid {
+        let (schema_version, project_count, feature_columns, memory_columns) = if is_valid {
             let sv = detect_schema_version(&conn)?;
             let count: i64 =
                 conn.query_row("SELECT COUNT(*) FROM projects", [], |r| r.get(0))?;
-            (sv, count)
+            let fc = detect_feature_columns(&conn);
+            let mc = detect_memory_columns(&conn);
+            (sv, count, fc, mc)
         } else {
-            (SchemaVersion::V1, 0)
+            (SchemaVersion::V1, 0, FeatureTableColumns::default(), MemoryTableColumns::default())
         };
 
         // Get mtime
@@ -120,6 +124,8 @@ impl ConnectionPool {
             project_count,
             is_valid,
             schema_version,
+            feature_columns,
+            memory_columns,
         });
 
         self.inner.insert(canonical, Arc::clone(&db_conn));

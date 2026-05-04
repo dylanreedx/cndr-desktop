@@ -41,6 +41,109 @@ pub fn detect_schema_version(conn: &Connection) -> DbResult<SchemaVersion> {
     }
 }
 
+/// Tracks which optional columns exist in the `features` table.
+/// Older conductor databases may lack session_id, commit_hash, archive_reason.
+#[derive(Debug, Clone, Copy)]
+pub struct FeatureTableColumns {
+    pub has_session_id: bool,
+    pub has_commit_hash: bool,
+    pub has_archive_reason: bool,
+}
+
+impl Default for FeatureTableColumns {
+    fn default() -> Self {
+        Self {
+            has_session_id: true,
+            has_commit_hash: true,
+            has_archive_reason: true,
+        }
+    }
+}
+
+pub fn detect_feature_columns(conn: &Connection) -> FeatureTableColumns {
+    let mut cols = FeatureTableColumns {
+        has_session_id: false,
+        has_commit_hash: false,
+        has_archive_reason: false,
+    };
+
+    let Ok(mut stmt) = conn.prepare("PRAGMA table_info(features)") else {
+        return cols;
+    };
+
+    let Ok(rows) = stmt.query_map([], |row| {
+        let name: String = row.get(1)?;
+        Ok(name)
+    }) else {
+        return cols;
+    };
+
+    for name in rows.flatten() {
+        match name.as_str() {
+            "session_id" => cols.has_session_id = true,
+            "commit_hash" => cols.has_commit_hash = true,
+            "archive_reason" => cols.has_archive_reason = true,
+            _ => {}
+        }
+    }
+
+    cols
+}
+
+/// Tracks which optional columns exist in the `memories` table.
+#[derive(Debug, Clone, Copy)]
+pub struct MemoryTableColumns {
+    pub has_importance: bool,
+    pub has_tags: bool,
+}
+
+impl Default for MemoryTableColumns {
+    fn default() -> Self {
+        Self {
+            has_importance: true,
+            has_tags: true,
+        }
+    }
+}
+
+pub fn detect_memory_columns(conn: &Connection) -> MemoryTableColumns {
+    let mut cols = MemoryTableColumns {
+        has_importance: false,
+        has_tags: false,
+    };
+
+    let Ok(mut stmt) = conn.prepare("PRAGMA table_info(memories)") else {
+        return cols;
+    };
+
+    let Ok(rows) = stmt.query_map([], |row| {
+        let name: String = row.get(1)?;
+        Ok(name)
+    }) else {
+        return cols;
+    };
+
+    for name in rows.flatten() {
+        match name.as_str() {
+            "importance" => cols.has_importance = true,
+            "tags" => cols.has_tags = true,
+            _ => {}
+        }
+    }
+
+    cols
+}
+
+/// Build the SELECT column list for features, using NULL for missing columns.
+pub fn feature_select_columns(cols: &FeatureTableColumns) -> String {
+    let base = "id, project_id, category, phase, description, steps, depends_on, status, \
+                priority, attempt_count, last_error, updated_at";
+    let sid = if cols.has_session_id { ", session_id" } else { ", NULL AS session_id" };
+    let ch = if cols.has_commit_hash { ", commit_hash" } else { ", NULL AS commit_hash" };
+    let ar = if cols.has_archive_reason { ", archive_reason" } else { ", NULL AS archive_reason" };
+    format!("{base}{sid}{ch}{ar}")
+}
+
 pub fn normalize_memory_importance(raw: Option<i64>) -> f64 {
     match raw {
         Some(v) => v as f64 / 10.0,

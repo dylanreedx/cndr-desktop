@@ -21,7 +21,7 @@ use crate::connection::ConnectionPool;
 use crate::error::DbResult;
 use crate::schema::SchemaVersion;
 use crate::schema::{
-    normalize_memory_access_count, normalize_memory_importance, normalize_memory_type,
+    feature_select_columns, normalize_memory_access_count, normalize_memory_type,
 };
 
 // ============================================================
@@ -281,8 +281,9 @@ pub fn query_features(
         }
 
         let where_clause = build_where(&conditions);
+        let select_cols = feature_select_columns(&db.feature_columns);
         let mut sql = format!(
-            "SELECT id, project_id, category, phase, description, steps, depends_on, status, priority, attempt_count, last_error, updated_at, session_id, commit_hash, archive_reason FROM features{where_clause}"
+            "SELECT {select_cols} FROM features{where_clause}"
         );
 
         if let Some(limit) = filters.limit {
@@ -564,10 +565,13 @@ pub fn query_memories(
             }
         } else {
             // V1: importance stored as integer (0-10), scale min_importance
+            // Only filter if the column actually exists
             if let Some(min_imp) = filters.min_importance {
-                let min_int = (min_imp * 10.0) as i64;
-                conditions.push("importance >= ?".to_string());
-                params.push(Box::new(min_int));
+                if db.memory_columns.has_importance {
+                    let min_int = (min_imp * 10.0) as i64;
+                    conditions.push("importance >= ?".to_string());
+                    params.push(Box::new(min_int));
+                }
             }
         }
 
@@ -580,10 +584,17 @@ pub fn query_memories(
                 ),
                 true,
             )
-        } else {
+        } else if db.memory_columns.has_importance {
             (
                 format!(
                     "SELECT id, project_id, name, content, importance FROM memories{where_clause}"
+                ),
+                false,
+            )
+        } else {
+            (
+                format!(
+                    "SELECT id, project_id, name, content, NULL AS importance FROM memories{where_clause}"
                 ),
                 false,
             )
@@ -674,14 +685,22 @@ pub fn query_memories(
                         let project_id: Option<String> = row.get(1)?;
                         let name: String = row.get(2)?;
                         let content: String = row.get(3)?;
-                        let raw_importance: Option<i64> = row.get(4)?;
+                        // Read as f64 to handle both INTEGER and REAL storage
+                        let raw_importance: Option<f64> = row.get(4)?;
                         Ok((id, project_id, name, content, raw_importance))
                     },
                 )?;
 
                 for row in rows {
                     let (id, project_id, name, content, raw_importance) = row?;
-                    let importance = normalize_memory_importance(raw_importance);
+                    // V1 integer importance: stored 0-10, divide by 10
+                    // V1 REAL importance (from ALTER TABLE): already 0.0-1.0
+                    // NULL: default to 0.5
+                    let importance = match raw_importance {
+                        Some(v) if v > 1.0 => v / 10.0, // integer-scale (0-10)
+                        Some(v) => v,                     // already normalized (0.0-1.0)
+                        None => 0.5,
+                    };
                     let memory_type = normalize_memory_type(None);
                     let access_count = normalize_memory_access_count(None);
                     let is_legacy = raw_importance.is_none();
@@ -898,7 +917,7 @@ fn like_search(
             Ok(())
         })?;
     } else {
-        // V1: only id, project_id, name, content, importance (integer)
+        // V1: only id, project_id, name, content, importance (integer or REAL or missing)
         let mut conditions = vec!["(name LIKE ? OR content LIKE ?)".to_string()];
         let mut params: Vec<Box<dyn ToSql>> = vec![
             Box::new(pattern.clone()),
@@ -911,8 +930,9 @@ fn like_search(
         }
 
         let where_clause = build_where(&conditions);
+        let imp_col = if db.memory_columns.has_importance { "importance" } else { "NULL AS importance" };
         let mut sql = format!(
-            "SELECT id, project_id, name, content, importance FROM memories{where_clause}"
+            "SELECT id, project_id, name, content, {imp_col} FROM memories{where_clause}"
         );
         if let Some(limit) = filters.limit {
             sql.push_str(&format!(" LIMIT {limit}"));
@@ -927,14 +947,18 @@ fn like_search(
                     let project_id: Option<String> = row.get(1)?;
                     let name: String = row.get(2)?;
                     let content: String = row.get(3)?;
-                    let raw_importance: Option<i64> = row.get(4)?;
+                    let raw_importance: Option<f64> = row.get(4)?;
                     Ok((id, project_id, name, content, raw_importance))
                 },
             )?;
 
             for row in rows {
                 let (id, project_id, name, content, raw_importance) = row?;
-                let importance = normalize_memory_importance(raw_importance);
+                let importance = match raw_importance {
+                    Some(v) if v > 1.0 => v / 10.0,
+                    Some(v) => v,
+                    None => 0.5,
+                };
                 let memory_type = normalize_memory_type(None);
                 let access_count = normalize_memory_access_count(None);
                 let is_legacy = raw_importance.is_none();
@@ -1158,7 +1182,7 @@ pub fn query_handoffs(
 
         let where_clause = build_where(&conditions);
         let mut sql = format!(
-            "SELECT id, project_id, session_id, current_task, next_steps, blockers, files_modified, git_commit, created_at FROM handoffs{where_clause}"
+            "SELECT id, project_id, COALESCE(session_id, '') AS session_id, current_task, next_steps, blockers, files_modified, git_commit, created_at FROM handoffs{where_clause}"
         );
 
         if let Some(limit) = filters.limit {
@@ -1284,7 +1308,7 @@ pub fn query_commits(
 
         let where_clause = build_where(&conditions);
         let mut sql = format!(
-            "SELECT id, feature_id, session_id, commit_hash, message, files_changed, created_at FROM commits{where_clause}"
+            "SELECT id, feature_id, COALESCE(session_id, '') AS session_id, commit_hash, message, files_changed, created_at FROM commits{where_clause}"
         );
 
         if let Some(limit) = filters.limit {
@@ -1400,7 +1424,7 @@ pub fn query_feature_errors(
 
         let where_clause = build_where(&conditions);
         let mut sql = format!(
-            "SELECT id, feature_id, session_id, error, error_type, stack_trace, attempt_number, created_at FROM feature_errors{where_clause}"
+            "SELECT id, feature_id, COALESCE(session_id, '') AS session_id, error, error_type, stack_trace, attempt_number, created_at FROM feature_errors{where_clause}"
         );
 
         if let Some(limit) = filters.limit {
@@ -1728,18 +1752,29 @@ pub fn query_stats(pool: &ConnectionPool) -> DbResult<DashboardStats> {
                 *memories_by_type.entry("general".to_string()).or_insert(0) += db_memory_count;
 
                 // V1: importance stored as integer (0-10), normalize by /10.0; NULL treated as 0.5
-                let mut stmt = conn.prepare(
-                    "SELECT COUNT(importance), COALESCE(SUM(importance), 0) FROM memories",
-                )?;
-                let (cnt, raw_sum): (i64, i64) = stmt.query_row([], |row| {
-                    let cnt: i64 = row.get(0)?;
-                    let sum: i64 = row.get(1)?;
-                    Ok((cnt, sum))
-                })?;
-                // Memories with NULL importance are legacy — treat as 0.5 each
-                let null_count = db_memory_count - cnt;
-                importance_count += db_memory_count;
-                importance_sum += raw_sum as f64 / 10.0 + null_count as f64 * 0.5;
+                // Some very old DBs don't have the importance column at all
+                let has_importance: bool = conn
+                    .prepare("SELECT importance FROM memories LIMIT 0")
+                    .is_ok();
+
+                if has_importance {
+                    let mut stmt = conn.prepare(
+                        "SELECT COUNT(importance), COALESCE(SUM(importance), 0.0) FROM memories",
+                    )?;
+                    let (cnt, raw_sum): (i64, f64) = stmt.query_row([], |row| {
+                        let cnt: i64 = row.get(0)?;
+                        let sum: f64 = row.get(1)?;
+                        Ok((cnt, sum))
+                    })?;
+                    // Memories with NULL importance are legacy — treat as 0.5 each
+                    let null_count = db_memory_count - cnt;
+                    importance_count += db_memory_count;
+                    importance_sum += raw_sum / 10.0 + null_count as f64 * 0.5;
+                } else {
+                    // No importance column — treat all as default 0.5
+                    importance_count += db_memory_count;
+                    importance_sum += db_memory_count as f64 * 0.5;
+                }
             }
 
             // Unresolved quality issues
@@ -1851,9 +1886,9 @@ fn search_features_in_db(
     limit: i64,
 ) -> DbResult<Vec<GlobalSearchResult>> {
     let pattern = format!("%{query}%");
+    let select_cols = feature_select_columns(&db.feature_columns);
     let sql = format!(
-        "SELECT id, project_id, category, phase, description, steps, depends_on, status, \
-         priority, attempt_count, last_error, updated_at, session_id, commit_hash, archive_reason \
+        "SELECT {select_cols} \
          FROM features \
          WHERE description LIKE ? OR category LIKE ? \
          LIMIT {limit}"
@@ -2028,7 +2063,7 @@ fn search_errors_in_db(
 ) -> DbResult<Vec<GlobalSearchResult>> {
     let pattern = format!("%{query}%");
     let sql = format!(
-        "SELECT id, feature_id, session_id, error, error_type, stack_trace, attempt_number, \
+        "SELECT id, feature_id, COALESCE(session_id, '') AS session_id, error, error_type, stack_trace, attempt_number, \
          created_at \
          FROM feature_errors \
          WHERE error LIKE ? OR stack_trace LIKE ? \
@@ -2253,7 +2288,7 @@ fn collect_commits_for_feed(
 
     let where_clause = build_where(&conditions);
     let sql = format!(
-        "SELECT id, feature_id, session_id, commit_hash, message, files_changed, created_at \
+        "SELECT id, feature_id, COALESCE(session_id, '') AS session_id, commit_hash, message, files_changed, created_at \
          FROM commits{where_clause} \
          ORDER BY created_at DESC, id ASC \
          LIMIT {fetch_limit}"
@@ -2331,7 +2366,7 @@ fn collect_handoffs_for_feed(
 
     let where_clause = build_where(&conditions);
     let sql = format!(
-        "SELECT id, project_id, session_id, current_task, next_steps, blockers, \
+        "SELECT id, project_id, COALESCE(session_id, '') AS session_id, current_task, next_steps, blockers, \
          files_modified, git_commit, created_at \
          FROM handoffs{where_clause} \
          ORDER BY created_at DESC, id ASC \
@@ -2426,7 +2461,7 @@ fn collect_feature_errors_for_feed(
 
     let where_clause = build_where(&conditions);
     let sql = format!(
-        "SELECT id, feature_id, session_id, error, error_type, stack_trace, attempt_number, \
+        "SELECT id, feature_id, COALESCE(session_id, '') AS session_id, error, error_type, stack_trace, attempt_number, \
          created_at \
          FROM feature_errors{where_clause} \
          ORDER BY created_at DESC, id ASC \
@@ -2722,9 +2757,9 @@ fn collect_features_for_feed(
     }
 
     let where_clause = build_where(&conditions);
+    let select_cols = feature_select_columns(&db.feature_columns);
     let sql = format!(
-        "SELECT id, project_id, category, phase, description, steps, depends_on, status, \
-         priority, attempt_count, last_error, updated_at, session_id, commit_hash, archive_reason \
+        "SELECT {select_cols} \
          FROM features{where_clause} \
          ORDER BY updated_at DESC, id ASC \
          LIMIT {fetch_limit}"
